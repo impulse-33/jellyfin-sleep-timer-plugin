@@ -17,7 +17,17 @@
 
     var s = document.createElement('script');
     s.id = 'sleepTimerInjectScript';
-    s.src = '/web/ConfigurationPage?name=sleep-timer-inject.js';
+
+    // Resolve the plugin's file endpoint from this script's own URL, so an install
+    // served under a base path (/jellyfin/web/...) loads the inject script from the
+    // same tree instead of a hardcoded /web/ path.
+    var base = '/web/ConfigurationPage';
+    var self = document.currentScript;
+    if (self && self.src && self.src.indexOf('ConfigurationPage') !== -1) {
+        base = self.src.split('?')[0];
+    }
+
+    s.src = base + '?name=sleep-timer-inject.js';
     s.onload = function() {
         console.log('[SleepTimer] Inject script loaded via auto-loader');
     };

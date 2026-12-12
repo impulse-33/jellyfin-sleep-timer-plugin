@@ -302,7 +302,18 @@
                         if (old) old.remove();
                         var s = target.document.createElement('script');
                         s.id = 'sleepTimerInjectScript';
-                        s.src = '/web/ConfigurationPage?name=sleep-timer-inject.js';
+
+                        // Derive the plugin file endpoint from this page's own URL so an
+                        // install served under a base path (/jellyfin/web/...) resolves
+                        // the script from the same tree instead of a hardcoded path.
+                        var base = '/web/ConfigurationPage';
+                        try {
+                            var here = window.location.pathname;
+                            var idx = here.indexOf('/web/');
+                            if (idx >= 0) base = here.substring(0, idx) + '/web/ConfigurationPage';
+                        } catch (e) { /* keep the default */ }
+
+                        s.src = base + '?name=sleep-timer-inject.js';
                         s.onload = function() { console.log('[SleepTimer] Inject script loaded'); };
                         s.onerror = function() { console.error('[SleepTimer] Failed to load inject script'); };
                         target.document.head.appendChild(s);
