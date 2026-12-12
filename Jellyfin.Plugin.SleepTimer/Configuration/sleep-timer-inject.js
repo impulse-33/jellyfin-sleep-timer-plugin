@@ -88,6 +88,7 @@
         return err;
     }
 
+    // POST JSON to the Sleep Timer API, returns parsed response
     function apiPost(path, body) {
         return fetch(getApiBase() + path, {
             method: 'POST',
@@ -330,6 +331,8 @@
 
         var autoCloseTimer = null;
 
+        // The panel closes itself 4s after the pointer stops moving so it can never
+        // sit on top of the player indefinitely; any interaction restarts the clock.
         function startAutoClose() {
             if (autoCloseTimer) clearTimeout(autoCloseTimer);
             autoCloseTimer = setTimeout(function() {
@@ -338,6 +341,7 @@
             }, 4000);
         }
 
+        // Stops the auto-close while the pointer is over the panel.
         function cancelAutoClose() {
             if (autoCloseTimer) {
                 clearTimeout(autoCloseTimer);
@@ -670,12 +674,17 @@
             startVolumeFade(fadeSeconds);
         }
 
+        // Removes the dialog and stops its countdown. The caller decides whether the
+        // timer itself should end; this only tears down the UI.
         function closePopup() {
             if (popupInterval) clearInterval(popupInterval);
             var p = document.getElementById('sleepTimerPopup');
             if (p) p.remove();
         }
 
+        // Tells the server what the viewer chose. UserId is sent for older servers
+        // that auto-detected the session by user; the current server ignores it and
+        // uses the authenticated caller instead.
         function reportResponse(action) {
             var userId = getCurrentUserId();
             if (!userId) return;
