@@ -1,7 +1,7 @@
 ---
 name: "Sleep Timer"
 guid: "a3f1c7d2-8e4b-4f6a-9c1d-2b5e8a7f3d60"
-version: "2.1.0.0"
+version: "2.1.1.0"
 targetAbi: "12.0.0.0"
 framework: "net10.0"
 overview: "Sleep timer for Jellyfin playback"
@@ -14,8 +14,14 @@ owner: "Shane"
 artifacts:
   - "Jellyfin.Plugin.SleepTimer.dll"
 changelog: >
-  Jellyfin 12.x compatibility: bumped targetAbi to 12.0.0.0, migrated to
-  .NET 10, updated Jellyfin SDK package references. Made popup grace period
-  configurable and added server-side config options (default duration,
-  grace period, enable/disable popup). Fixed repo URL mismatch in manifest
-  and README.
+  Timers now end the way they should: "Stop Now" terminates the timer instead
+  of leaving it armed for a second Stop at the popup deadline, and a timer is
+  dropped when playback stops or the session ends, so a timer set before you
+  stop watching can no longer fire at whatever plays later. No more phantom
+  "Are you still watching?" dialogs on page load, after a cancel from another
+  device, or after a server restart. The popup and settings panel are now
+  visible in fullscreen, and the OSD button survives player rebuilds.
+  Installs served under a base path no longer fail to load the script, and
+  compressed dashboard pages are no longer corrupted. Security: every endpoint
+  now acts on the authenticated caller and rejects other users' sessions, and
+  the timer list is administrator-only. Timers are capped at 24 hours.

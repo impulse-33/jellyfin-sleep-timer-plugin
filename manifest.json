@@ -8,6 +8,14 @@
         "category": "General",
         "versions": [
             {
+                "version": "2.1.1.0",
+                "changelog": "Timers end properly: \"Stop Now\" terminates the timer instead of leaving it armed for a second Stop at the popup deadline, and a timer is dropped when playback stops or the session ends, so a timer set before you stop watching can no longer fire at whatever plays later. No more phantom \"Are you still watching?\" dialogs on page load, after a cancel from another device, or after a server restart. The popup and settings panel are visible in fullscreen, and the OSD button survives player rebuilds. Installs served under a base path load the script again, and compressed dashboard pages are no longer corrupted. Security: every endpoint now acts on the authenticated caller and rejects other users' sessions; the timer list is administrator-only. Timers are capped at 24 hours.",
+                "targetAbi": "12.0.0.0",
+                "sourceUrl": "https://github.com/impulse-33/jellyfin-sleep-timer-plugin/releases/download/v2.1.1/sleep-timer-2.1.1.zip",
+                "checksum": "16744b44e6522d1d7058a218b97e6171",
+                "timestamp": "2026-12-12T20:16:50Z"
+            },
+            {
                 "version": "2.1.0.0",
                 "changelog": "Volume fade: playback ramps from its current level to zero over the popup grace period instead of cutting out abruptly, then restores the original volume. Off by default; enable via the new \"Fade volume out before stopping\" setting. Fade is driven by timeupdate so it survives background-tab throttling. Popup countdown now respects the configured grace period instead of assuming 60 seconds.",
                 "targetAbi": "12.0.0.0",
