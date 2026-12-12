@@ -80,13 +80,21 @@
     }
 
     // POST JSON to the Sleep Timer API, returns parsed response
+    // Error carrying the HTTP status, so callers can tell "this resource does not
+    // exist" (404) from a network or server failure instead of guessing.
+    function apiError(path, status) {
+        var err = new Error(path + ' returned ' + status);
+        err.status = status;
+        return err;
+    }
+
     function apiPost(path, body) {
         return fetch(getApiBase() + path, {
             method: 'POST',
             headers: authHeaders(),
             body: JSON.stringify(body)
         }).then(function(r) {
-            if (!r.ok) throw new Error(path + ' returned ' + r.status);
+            if (!r.ok) throw apiError(path, r.status);
             return r.json();
         });
     }
@@ -97,7 +105,7 @@
             method: 'DELETE',
             headers: authHeaders()
         }).then(function(r) {
-            if (!r.ok) throw new Error(path + ' returned ' + r.status);
+            if (!r.ok) throw apiError(path, r.status);
             return r.json();
         });
     }
@@ -107,7 +115,7 @@
         return fetch(getApiBase() + path, {
             headers: authHeaders()
         }).then(function(r) {
-            if (!r.ok) throw new Error(path + ' returned ' + r.status);
+            if (!r.ok) throw apiError(path, r.status);
             return r.json();
         });
     }
@@ -200,8 +208,10 @@
         clearBtn.innerHTML = '<span class="xlargePaperIconButton material-icons" aria-hidden="true" style="font-size:1.2em">close</span>';
         clearBtn.addEventListener('click', function(e) {
             e.stopPropagation();
-            cancelTimer();
-            notify('Sleep timer cleared');
+            // Only claim the timer was cleared once the server confirms it.
+            cancelTimer().then(function(cleared) {
+                if (cleared) notify('Sleep timer cleared');
+            });
         });
 
         wrapper.appendChild(countdown);
@@ -383,7 +393,9 @@
             '</div>'
         ].join('');
 
-        document.body.appendChild(panel);
+        // In fullscreen only the player subtree is rendered, so a body-level panel is
+        // invisible exactly when the timer matters most.
+        (document.fullscreenElement || document.body).appendChild(panel);
 
         panel.addEventListener('click', startAutoClose);
         panel.addEventListener('mousemove', startAutoClose);
@@ -503,14 +515,15 @@
         });
     }
 
-    // Cancels the running timer via the server API
+    // Cancels the running timer via the server API. Resolves to true when the server
+    // actually cancelled it, so callers can avoid reporting success on a failure.
     function cancelTimer() {
         if (!currentSessionId) {
             console.warn('[SleepTimer] No session ID for cancel');
-            return;
+            return Promise.resolve(false);
         }
 
-        apiDelete('/SleepTimer/Cancel/' + currentSessionId)
+        return apiDelete('/SleepTimer/Cancel/' + currentSessionId)
         .then(function() {
             sleepTimerEnd = null;
             popupShown = false;
@@ -520,9 +533,11 @@
             }
             updateOsdCountdown(0);
             currentSessionId = null;
+            return true;
         })
         .catch(function(e) {
             console.error('[SleepTimer] Cancel failed:', e);
+            return false;
         });
     }
 
@@ -583,6 +598,19 @@
                 }
             })
             .catch(function(e) {
+                if (e && e.status === 404) {
+                    // 404 means the server has no timer for this user: cancelled from
+                    // another device, expired with the popup disabled, or the server
+                    // restarted. Showing the dialog here would block a dead player for
+                    // the whole grace period, so stand down instead.
+                    popupShown = false;
+                    sleepTimerEnd = null;
+                    updateOsdCountdown(0);
+                    return;
+                }
+
+                // Genuine failure (network, timeout, 5xx): the local countdown is the
+                // only information left, so use it.
                 console.error('[SleepTimer] Could not read grace period, using fallback:', e);
                 showStillWatchingPopup(Math.round(popupTimeoutMs / 1000), null);
             });
@@ -599,7 +627,7 @@
         var existing = document.getElementById('sleepTimerPopup');
         if (existing) existing.remove();
 
-        var remaining = secondsRemaining || 60;
+        var remaining = (secondsRemaining === null || secondsRemaining === undefined) ? 60 : secondsRemaining;
         var popupInterval = null;
 
         var popup = document.createElement('div');
@@ -632,7 +660,8 @@
             '</div>'
         ].join('');
 
-        document.body.appendChild(popup);
+        // Same fullscreen rule as the panel: mount where the viewer can actually see it.
+        (document.fullscreenElement || document.body).appendChild(popup);
 
         // Begin the volume fade (if the server says one is active).
         // The fade runs in parallel with the countdown so audio is already
@@ -898,26 +927,21 @@
     // ------------------------------------------------------------------
 
     function startOsdWatcher() {
-        // Try immediately — OSD might already be present
-        if (injectButton()) return;
+        // Try immediately — the OSD might already be present.
+        injectButton();
 
-        // Otherwise, watch for DOM changes that indicate the player loaded
+        // Always install the observer. Returning early when the button already
+        // existed (clicking Install mid-playback, or any re-injection) left no observer
+        // at all, so the next player rebuild dropped the button until a page reload.
         if (mutationObserver) mutationObserver.disconnect();
 
-        mutationObserver = new MutationObserver(function(mutations) {
-            // Check if the OSD appeared or was rebuilt
-            for (var i = 0; i < mutations.length; i++) {
-                if (mutations[i].addedNodes.length > 0) {
-                    if (injectButton()) {
-                        // Button injected — keep watching for OSD rebuilds (show switches)
-                        // Don't disconnect; the observer handles re-injection
-                        return;
-                    }
-                }
-            }
+        mutationObserver = new MutationObserver(function() {
+            // injectButton early-outs when .btnSleepTimer is present, so running it on
+            // every batch is cheap and also repairs a rebuild that only removed nodes.
+            injectButton();
         });
 
-        // Watch the entire body subtree for added nodes (player is deep in the DOM)
+        // Watch the whole body subtree: the player is deep in the DOM.
         mutationObserver.observe(document.body, {
             childList: true,
             subtree: true
@@ -988,6 +1012,22 @@
 
     try { window.addEventListener('pagehide', pageHideHandler); } catch (e) { /* noop */ }
     try { document.addEventListener('visibilitychange', visibilityHandler); } catch (e) { /* noop */ }
+
+    // Entering or leaving fullscreen changes which subtree is rendered. Re-parent the
+    // panel and popup so they follow the viewer instead of disappearing while the
+    // player is fullscreen, which is the normal way people watch.
+    var fullscreenHandler = function() {
+        var host = document.fullscreenElement || document.body;
+        var ids = ['sleepTimerPopup', 'sleepTimerPanel'];
+        for (var i = 0; i < ids.length; i++) {
+            var el = document.getElementById(ids[i]);
+            if (el && el.parentNode !== host) {
+                try { host.appendChild(el); } catch (e) { /* noop */ }
+            }
+        }
+    };
+
+    try { document.addEventListener('fullscreenchange', fullscreenHandler); } catch (e) { /* noop */ }
 
 
     // ------------------------------------------------------------------
