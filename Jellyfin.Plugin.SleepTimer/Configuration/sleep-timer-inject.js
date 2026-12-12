@@ -11,9 +11,30 @@
 //
 // Jellyfin 12.x compatibility: uses multiple selector strategies to find
 // the OSD button container, falling back gracefully if class names change.
+//
+// Layout of this file, in order — each section starts with a banner comment:
+//   API helpers            getApiBase, authHeaders, apiGet/apiPost/apiDelete
+//   Server sync            syncFromServer — resume a timer after a page reload
+//   Button + OSD           createSleepTimerButton, findOsdInsertionPoint, injectButton
+//   Panel UI               showSleepTimerPanel: presets, extend, cancel, auto-close
+//   Timer logic            startDurationTimer, extendTimer, cancelTimer, startCountdown
+//   Popup                  promptExpiry, showStillWatchingPopup and its two choices
+//   Volume fade            startVolumeFade, applyFadeStep, restoreVolume
+//   Notices                notify — the transient toast
+//   OSD detection          startOsdWatcher, the MutationObserver that keeps the button
+//   Lifecycle              cleanup, fullscreen re-parenting, visibility, boot
 
 (function() {
     'use strict';
+
+    // Tuning constants. Kept in one place so the timing and stacking decisions are
+    // visible without decoding literals scattered through the DOM code.
+    var TICK_MS = 1000;          // countdown tick and fade backstop resolution
+    var AUTO_CLOSE_MS = 4000;    // settings panel closes itself once the pointer rests
+    var Z_PANEL = 9999;          // below the popup: when both are open, the popup wins
+    var Z_POPUP = 10000;         // above the panel
+    var Z_TOAST = 10001;         // above everything: a notice must stay readable
+    var DEFAULT_GRACE_MS = 60000; // used only when the server's grace period is unknown
 
     // Clean up any previous instance (re-injection safety)
     if (window.__sleepTimerCleanup) { window.__sleepTimerCleanup(); }
@@ -22,7 +43,7 @@
     var sleepTimerEnd = null;             // epoch ms, synced from server EndTime
     var currentSessionId = null;          // session ID from server
     var popupShown = false;               // true while the popup is visible
-    var popupTimeoutMs = 60000;           // fallback grace period if server value unavailable
+    var popupTimeoutMs = DEFAULT_GRACE_MS; // fallback grace period if server value unavailable
     var syncedFromServer = false;         // guard so syncFromServer runs once
     var mutationObserver = null;          // MutationObserver for OSD detection
     var fadeInterval = null;              // backstop interval handle for the volume fade
@@ -79,7 +100,6 @@
         return null;
     }
 
-    // POST JSON to the Sleep Timer API, returns parsed response
     // Error carrying the HTTP status, so callers can tell "this resource does not
     // exist" (404) from a network or server failure instead of guessing.
     function apiError(path, status) {
@@ -338,7 +358,7 @@
             autoCloseTimer = setTimeout(function() {
                 var p = document.getElementById('sleepTimerPanel');
                 if (p) p.remove();
-            }, 4000);
+            }, AUTO_CLOSE_MS);
         }
 
         // Stops the auto-close while the pointer is over the panel.
@@ -361,7 +381,7 @@
             'border:1px solid #333',
             'border-radius:8px',
             'padding:20px',
-            'z-index:9999',
+            'z-index:' + Z_PANEL,
             'color:#ddd',
             'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif',
             'min-width:280px',
@@ -576,7 +596,7 @@
                 // fade always use the configured grace period.
                 promptExpiry();
             }
-        }, 1000);
+        }, TICK_MS);
     }
 
     // Asks the server how long the grace period is, then shows the popup.
@@ -645,7 +665,7 @@
             'border:1px solid #333',
             'border-radius:12px',
             'padding:32px',
-            'z-index:10000',
+            'z-index:' + Z_POPUP,
             'color:#ddd',
             'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif',
             'text-align:center',
@@ -747,7 +767,7 @@
                 // Server will hard-stop as fallback — no need to send another
                 // response; the server's monitor loop handles this.
             }
-        }, 1000);
+        }, TICK_MS);
     }
 
     // ------------------------------------------------------------------
@@ -812,7 +832,7 @@
         }
 
         // Backstop driver: covers the case where timeupdate stalls.
-        fadeInterval = setInterval(applyFadeStep, 1000);
+        fadeInterval = setInterval(applyFadeStep, TICK_MS);
 
         // Apply the first step immediately so the ramp starts without a delay.
         applyFadeStep();
@@ -918,7 +938,7 @@
             'color:#fff',
             'padding:10px 20px',
             'border-radius:6px',
-            'z-index:10001',
+            'z-index:' + Z_TOAST,
             'font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif',
             'font-size:0.9rem',
             'transition:opacity 0.3s'

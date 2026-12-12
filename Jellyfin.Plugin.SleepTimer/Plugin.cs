@@ -93,12 +93,6 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
                 MenuSection = "Sleep Timer",
                 EmbeddedResourcePath = GetType().Namespace + ".Configuration.configPage.html"
             },
-            // Config page helper (no-op — logic is inline in configPage.html)
-            new PluginPageInfo
-            {
-                Name = "sleep-timer.js",
-                EmbeddedResourcePath = GetType().Namespace + ".Configuration.sleep-timer.js"
-            },
             // Client-side injection script — adds the OSD button and timer logic
             new PluginPageInfo
             {

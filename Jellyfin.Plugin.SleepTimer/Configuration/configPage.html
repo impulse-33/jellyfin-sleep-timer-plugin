@@ -205,6 +205,8 @@
                         return '';
                     }
 
+                    // Headers for every API call: the token Jellyfin already holds for
+                    // this page, plus a JSON content type.
                     function authHeaders() {
                         return {
                             'X-Emby-Token': getAuthToken(),
@@ -218,6 +220,7 @@
                     // POST /Plugins/{guid}/Configuration -> save config JSON
                     var PLUGIN_GUID = 'a3f1c7d2-8e4b-4f6a-9c1d-2b5e8a7f3d60';
 
+                    // Writes a short status line under the save button and clears it again.
                     function setSaveStatus(msg, isError) {
                         var el = document.getElementById('saveConfigStatus');
                         if (!el) return;
@@ -226,6 +229,7 @@
                         setTimeout(function() { el.textContent = ''; }, 4000);
                     }
 
+                    // Reads the plugin's stored configuration and fills the form with it.
                     function loadServerConfig() {
                         var base = getApiBase();
                         fetch(base + '/Plugins/' + PLUGIN_GUID + '/Configuration', {
@@ -252,6 +256,9 @@
                         });
                     }
 
+                    // Writes the form back to the plugin's configuration. Values are
+                    // clamped here as well as on the server so a typo cannot post a
+                    // grace period or duration the manager would reject.
                     function saveServerConfig() {
                         var grace = parseInt(document.getElementById('popupGracePeriod').value, 10);
                         if (isNaN(grace) || grace < 0) grace = 0;
@@ -405,9 +412,11 @@
                     }
 
                     // --- Init ---
-                    // Auto-loading on every page is handled by server-side middleware
-                    // that injects sleeptimer-autoloader.js into Jellyfin's main HTML.
-                    // This persists across server restarts.
+                    // Per-device auto-loading is handled by server-side middleware that
+                    // injects sleeptimer-autoloader.js into Jellyfin's main HTML; the
+                    // install flag it reads lives in this browser's localStorage, so it
+                    // survives reloads and restarts. Timer state itself does not — it
+                    // lives in the server process memory.
                     initButtons();
                 </script>
             </div>
