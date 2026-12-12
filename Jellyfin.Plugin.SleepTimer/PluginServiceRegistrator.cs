@@ -17,7 +17,11 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
     /// <inheritdoc />
     public void RegisterServices(IServiceCollection serviceCollection, IServerApplicationHost applicationHost)
     {
-        serviceCollection.AddSingleton<SleepTimerService>();
+        // Transient, matching what Jellyfin's AddControllersAsServices already does
+        // (TryAddTransient). A singleton here would win over that and serve every
+        // request from one instance, which becomes a captive-dependency bug the first
+        // time a scoped service is injected.
+        serviceCollection.AddTransient<SleepTimerService>();
 
         // Register middleware via IStartupFilter so it runs in the pipeline
         serviceCollection.AddTransient<IStartupFilter, SleepTimerStartupFilter>();

@@ -1,4 +1,5 @@
 using System.Collections.Concurrent;
+using MediaBrowser.Controller.Library;
 using MediaBrowser.Controller.Session;
 using MediaBrowser.Model.Session;
 using Microsoft.Extensions.Logging;
@@ -43,6 +44,18 @@ public class SleepTimerManager : IDisposable
     private bool _enableVolumeFade;
 
     /// <summary>
+    /// Longest timer the server will accept, in minutes. Guards DateTime.AddMinutes
+    /// from overflow and stops a client from arming a timer for days.
+    /// </summary>
+    private const int MaxDurationMinutes = 1440;
+
+    /// <summary>
+    /// 1 while a monitor pass is in flight. System.Threading.Timer does not
+    /// serialise callbacks, so a slow pass must not overlap the next one.
+    /// </summary>
+    private int _monitorRunning;
+
+    /// <summary>
     /// How often the monitor loop checks all timers (milliseconds).
     /// </summary>
     private const int MonitorIntervalMs = 1000;
@@ -65,6 +78,54 @@ public class SleepTimerManager : IDisposable
         _cleanupTimer = new Timer(CleanupExpiredTimers, null, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
         // Single monitor timer checks all active timers — no per-timer polling loops
         _monitorTimer = new Timer(MonitorAllTimers, null, TimeSpan.FromMilliseconds(MonitorIntervalMs), TimeSpan.FromMilliseconds(MonitorIntervalMs));
+
+        // A timer only means something while something is playing. Without these, a
+        // 30-minute timer set at 22:00 survived the viewer stopping at 22:05 and then
+        // fired at 22:30 against whatever was playing by then.
+        _sessionManager.PlaybackStopped += OnPlaybackStopped;
+        _sessionManager.SessionEnded += OnSessionEnded;
+    }
+
+    /// <summary>
+    /// Drops a timer when playback stops on its own. A stop issued by this manager has
+    /// already removed the timer, so TryRemove fails and nothing is logged.
+    /// </summary>
+    /// <param name="sender">Event source.</param>
+    /// <param name="e">Playback stop information.</param>
+    private void OnPlaybackStopped(object? sender, PlaybackStopEventArgs e)
+    {
+        DropTimerForEndedPlayback(e?.Session?.Id);
+    }
+
+    /// <summary>
+    /// Drops a timer when the session disappears (browser closed, device gone).
+    /// </summary>
+    /// <param name="sender">Event source.</param>
+    /// <param name="e">Session information.</param>
+    private void OnSessionEnded(object? sender, SessionEventArgs e)
+    {
+        DropTimerForEndedPlayback(e?.SessionInfo?.Id);
+    }
+
+    /// <summary>
+    /// Removes the timer for a session whose playback ended without the timer firing.
+    /// </summary>
+    /// <param name="sessionId">Session that stopped playing.</param>
+    private void DropTimerForEndedPlayback(string? sessionId)
+    {
+        if (string.IsNullOrEmpty(sessionId))
+        {
+            return;
+        }
+
+        if (_timers.TryRemove(sessionId, out var timer) &&
+            timer.State is SleepTimerState.Running or SleepTimerState.PopupPending)
+        {
+            timer.State = SleepTimerState.Cancelled;
+            _logger.LogInformation(
+                "Sleep timer dropped for session {SessionId}: playback ended before the timer fired",
+                sessionId);
+        }
     }
 
     /// <summary>
@@ -129,10 +190,13 @@ public class SleepTimerManager : IDisposable
         Guid userId,
         int durationMinutes)
     {
-        // Validate duration
-        if (durationMinutes <= 0)
+        // Validate duration: reject zero/negative, and cap so EndTime cannot overflow.
+        if (durationMinutes <= 0 || durationMinutes > MaxDurationMinutes)
         {
-            _logger.LogWarning("Rejecting sleep timer with invalid duration: {Minutes} minutes", durationMinutes);
+            _logger.LogWarning(
+                "Rejecting sleep timer with invalid duration: {Minutes} minutes (allowed 1-{Max})",
+                durationMinutes,
+                MaxDurationMinutes);
             return;
         }
 
@@ -192,16 +256,18 @@ public class SleepTimerManager : IDisposable
     /// </summary>
     /// <param name="sessionId">Jellyfin session ID.</param>
     /// <param name="additionalMinutes">Minutes to add to EndTime.</param>
-    public void ExtendTimer(string sessionId, int additionalMinutes)
+    /// <returns>True when a timer was extended; false when none matched.</returns>
+    public bool ExtendTimer(string sessionId, int additionalMinutes)
     {
-        if (additionalMinutes <= 0)
+        if (additionalMinutes <= 0 || additionalMinutes > MaxDurationMinutes)
         {
             _logger.LogWarning("Rejecting extend with invalid duration: {Minutes} minutes", additionalMinutes);
-            return;
+            return false;
         }
 
         if (_timers.TryGetValue(sessionId, out var timer))
         {
+            // Bound the extension so repeated calls cannot overflow DateTime.
             timer.EndTime = timer.EndTime.AddMinutes(additionalMinutes);
             // If the timer was in popup-pending state, go back to running
             if (timer.State == SleepTimerState.PopupPending)
@@ -215,7 +281,13 @@ public class SleepTimerManager : IDisposable
             _logger.LogInformation("Sleep timer extended for session {SessionId}: +{Minutes} minutes (new end: {EndTime:HH:mm:ss} UTC)",
                 sessionId, additionalMinutes, timer.EndTime);
             TimerUpdated?.Invoke(this, new SleepTimerEventArgs(timer));
+            return true;
         }
+
+        // Reporting success here made the client advance its own countdown while the
+        // server had nothing to extend, so the two drifted until the OSD was rebuilt.
+        _logger.LogWarning("Extend requested for session {SessionId} with no active timer", sessionId);
+        return false;
     }
 
     /// <summary>
@@ -235,8 +307,17 @@ public class SleepTimerManager : IDisposable
 
         if (action == "stop")
         {
+            // The user chose to stop now. Terminate the timer for real: leaving it in
+            // the dictionary kept the monitor's PopupPending branch armed, so a second
+            // Stop went out at the popup deadline and TimerByUser kept advertising a
+            // timer that no longer existed, which re-showed the dialog after a reload.
             _logger.LogInformation("User chose to stop playback for session {SessionId}", sessionId);
+
+            timer.State = SleepTimerState.Stopped;
+            timer.IsExpired = true;
+            _timers.TryRemove(sessionId, out _);
             _ = StopPlaybackAsync(timer);
+            TimerExpired?.Invoke(this, new SleepTimerEventArgs(timer));
         }
         else if (action == "continue")
         {
@@ -260,6 +341,30 @@ public class SleepTimerManager : IDisposable
     {
         if (_disposed) return;
 
+        // Timer callbacks are not serialised. Skip a tick rather than let two passes
+        // read and write the same timer state concurrently (double popup transition,
+        // double Stop).
+        if (Interlocked.CompareExchange(ref _monitorRunning, 1, 0) != 0)
+        {
+            return;
+        }
+
+        try
+        {
+            MonitorAllTimersCore();
+        }
+        finally
+        {
+            Interlocked.Exchange(ref _monitorRunning, 0);
+        }
+    }
+
+    /// <summary>
+    /// One pass over every active timer: start the popup at EndTime, hard-stop at the
+    /// popup deadline, and stop immediately when the popup is disabled.
+    /// </summary>
+    private void MonitorAllTimersCore()
+    {
         var now = DateTime.UtcNow;
 
         foreach (var kvp in _timers)
@@ -375,6 +480,10 @@ public class SleepTimerManager : IDisposable
 
         _cleanupTimer.Dispose();
         _monitorTimer.Dispose();
+
+        _sessionManager.PlaybackStopped -= OnPlaybackStopped;
+        _sessionManager.SessionEnded -= OnSessionEnded;
+
         _disposed = true;
     }
 }
