@@ -578,7 +578,9 @@
 
             var remaining = Math.max(0, Math.round((sleepTimerEnd - Date.now()) / 1000));
             updateOsdCountdown(remaining);
-            notify('Sleep timer extended to ' + formatTime(remaining));
+            // No computed time in the toast: it would be this device's clock, which can be
+            // ahead of the server's, and "extended to 0:00" reads as a failure.
+            notify('Sleep timer extended');
         })
         .catch(function(e) {
             console.error('[SleepTimer] Extend failed:', e);

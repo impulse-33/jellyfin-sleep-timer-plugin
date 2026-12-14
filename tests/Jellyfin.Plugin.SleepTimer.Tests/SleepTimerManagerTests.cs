@@ -51,7 +51,7 @@ public class SleepTimerManagerTests : IDisposable
     [Theory]
     [InlineData(0)]
     [InlineData(-5)]
-    [InlineData(1441)]
+    [InlineData(SleepTimerManager.MaxDurationMinutes + 1)]
     public void StartTimer_rejects_invalid_durations(int minutes)
     {
         var manager = CreateManager();
@@ -91,10 +91,10 @@ public class SleepTimerManagerTests : IDisposable
         manager.StartTimer("s1", Guid.NewGuid(), 30);
         var before = manager.GetTimer("s1")!.EndTime;
 
-        Assert.True(manager.ExtendTimer("s1", 5));
+        Assert.NotNull(manager.ExtendTimer("s1", 5));
         Assert.Equal(before.AddMinutes(5), manager.GetTimer("s1")!.EndTime);
-        Assert.False(manager.ExtendTimer("unknown", 5));
-        Assert.False(manager.ExtendTimer("s1", 0));
+        Assert.Null(manager.ExtendTimer("unknown", 5));
+        Assert.Null(manager.ExtendTimer("s1", 0));
     }
 
     [Fact]
@@ -106,7 +106,7 @@ public class SleepTimerManagerTests : IDisposable
         manager.Tick();
         Assert.Equal(SleepTimerState.PopupPending, manager.GetTimer("s1")!.State);
 
-        Assert.True(manager.ExtendTimer("s1", 5));
+        Assert.NotNull(manager.ExtendTimer("s1", 5));
 
         var timer = manager.GetTimer("s1")!;
         Assert.Equal(SleepTimerState.Running, timer.State);
@@ -415,7 +415,7 @@ public class SleepTimerManagerTests : IDisposable
         _clock.Advance(TimeSpan.FromMinutes(1) + TimeSpan.FromSeconds(200));
         Assert.Equal(SleepTimerState.PopupPending, manager.GetTimer("s1")!.State);
 
-        Assert.True(manager.ExtendTimer("s1", 5));
+        Assert.NotNull(manager.ExtendTimer("s1", 5));
 
         var timer = manager.GetTimer("s1")!;
         Assert.Equal(SleepTimerState.Running, timer.State);
@@ -426,6 +426,23 @@ public class SleepTimerManagerTests : IDisposable
     }
 
     [Fact]
+    public async Task Extending_a_timer_whose_deadline_already_passed_stops_it_instead()
+    {
+        // With the popup disabled there is no pending state to catch: a deadline that
+        // passed between monitor ticks means the timer has ended. Reviving it would hand
+        // back minutes the viewer never asked to keep.
+        var manager = CreateManager(graceSeconds: 0, popup: false);
+        manager.StartTimer("s1", Guid.NewGuid(), 1);
+        _clock.Advance(TimeSpan.FromMinutes(1) + JustOver);
+
+        Assert.Null(manager.ExtendTimer("s1", 5));
+        await Task.Delay(50);
+
+        Assert.Single(_fake.Commands);
+        Assert.Null(manager.GetTimer("s1"));
+    }
+
+    [Fact]
     public void Extend_is_capped_at_the_maximum_duration_from_now()
     {
         // Repeated "+30m" taps must not walk a timer days into the future; the same
@@ -433,7 +450,7 @@ public class SleepTimerManagerTests : IDisposable
         var manager = CreateManager();
         manager.StartTimer("s1", Guid.NewGuid(), 30);
 
-        Assert.True(manager.ExtendTimer("s1", SleepTimerManager.MaxDurationMinutes));
+        Assert.NotNull(manager.ExtendTimer("s1", SleepTimerManager.MaxDurationMinutes));
 
         Assert.Equal(Now.AddMinutes(SleepTimerManager.MaxDurationMinutes), manager.GetTimer("s1")!.EndTime);
     }

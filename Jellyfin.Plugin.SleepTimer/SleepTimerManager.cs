@@ -343,16 +343,21 @@ public class SleepTimerManager : IDisposable
     /// </summary>
     /// <param name="sessionId">Jellyfin session ID.</param>
     /// <param name="additionalMinutes">Minutes to add to EndTime.</param>
-    /// <returns>True when a timer was extended; false when none matched or the amount was invalid.</returns>
-    public bool ExtendTimer(string sessionId, int additionalMinutes)
+    /// <returns>
+    /// The end time the timer now has, or null when nothing was extended — no such timer,
+    /// an invalid amount, or a timer that had already ended and was stopped instead.
+    /// </returns>
+    public DateTime? ExtendTimer(string sessionId, int additionalMinutes)
     {
         if (additionalMinutes <= 0 || additionalMinutes > MaxDurationMinutes)
         {
             _logger.LogWarning("Rejecting extend with invalid duration: {Minutes} minutes", additionalMinutes);
-            return false;
+            return null;
         }
 
-        DateTime newEnd;
+        SleepTimer? toStop = null;
+        DateTime? newEnd = null;
+
         lock (_sync)
         {
             if (!_timers.TryGetValue(sessionId, out var timer))
@@ -360,36 +365,59 @@ public class SleepTimerManager : IDisposable
                 // Reporting success here made the client advance its own countdown while the
                 // server had nothing to extend, so the two drifted until the OSD was rebuilt.
                 _logger.LogWarning("Extend requested for session {SessionId} with no active timer", sessionId);
-                return false;
+                return null;
             }
 
-            // Measured from the later of EndTime and now: a timer that has already fired
-            // (PopupPending) has an EndTime in the past, and adding to that would hand
-            // back an instant that is still past — the next pass would re-open the popup
-            // instead of the viewer getting the minutes they asked for.
             var now = UtcNow;
-            var baseline = timer.EndTime > now ? timer.EndTime : now;
 
-            // Repeated "+30m" taps must not walk a timer arbitrarily far into the
-            // future: the limit that bounds a start bounds the result too.
-            var ceiling = now.AddMinutes(MaxDurationMinutes);
-            var requestedEnd = baseline.AddMinutes(additionalMinutes);
-            timer.EndTime = requestedEnd > ceiling ? ceiling : requestedEnd;
-            newEnd = timer.EndTime;
+            // Catch the timer up first. A deadline that passed since the last monitor pass
+            // (or with the popup disabled) means this timer has already ended, and reviving
+            // it would hand back minutes the viewer never asked to keep — so it is stopped
+            // and the extend is refused.
+            toStop = Advance(timer, now);
 
-            // If the timer was in popup-pending state, go back to running
-            if (timer.State == SleepTimerState.PopupPending)
+            if (toStop == null && _timers.ContainsKey(sessionId))
             {
-                timer.State = SleepTimerState.Running;
-                timer.PopupDeadline = null;
-                timer.FadeEnabled = false;
-                timer.FadeDurationSeconds = 0;
+                // Measured from the later of EndTime and now: a timer that has already fired
+                // (PopupPending) has an EndTime in the past, and adding to that would hand
+                // back an instant that is still past — the next pass would re-open the popup
+                // instead of the viewer getting the minutes they asked for.
+                var baseline = timer.EndTime > now ? timer.EndTime : now;
+
+                // Repeated "+30m" taps must not walk a timer arbitrarily far into the
+                // future: the limit that bounds a start bounds the result too.
+                var ceiling = now.AddMinutes(MaxDurationMinutes);
+                var requestedEnd = baseline.AddMinutes(additionalMinutes);
+                timer.EndTime = requestedEnd > ceiling ? ceiling : requestedEnd;
+                newEnd = timer.EndTime;
+
+                // If the timer was in popup-pending state, go back to running
+                if (timer.State == SleepTimerState.PopupPending)
+                {
+                    timer.State = SleepTimerState.Running;
+                    timer.PopupDeadline = null;
+                    timer.FadeEnabled = false;
+                    timer.FadeDurationSeconds = 0;
+                }
             }
         }
 
+        if (toStop != null)
+        {
+            _ = StopPlaybackAsync(toStop);
+            return null;
+        }
+
+        if (newEnd == null)
+        {
+            // Advance dropped it: the resume grace elapsed while it was interrupted.
+            _logger.LogWarning("Extend requested for session {SessionId} after its timer ended", sessionId);
+            return null;
+        }
+
         _logger.LogInformation("Sleep timer extended for session {SessionId}: +{Minutes} minutes (new end: {EndTime:HH:mm:ss} UTC)",
-            sessionId, additionalMinutes, newEnd);
-        return true;
+            sessionId, additionalMinutes, newEnd.Value);
+        return newEnd;
     }
 
     /// <summary>

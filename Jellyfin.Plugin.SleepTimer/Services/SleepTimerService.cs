@@ -363,21 +363,20 @@ public class SleepTimerService : ControllerBase
             return NotFound("No sleep timer for that session.");
         }
 
-        if (!_timerManager.ExtendTimer(sessionId, request.AdditionalMinutes))
+        var newEnd = _timerManager.ExtendTimer(sessionId, request.AdditionalMinutes);
+        if (newEnd == null)
         {
-            // The manager refuses invalid or missing timers. Reporting success here used
-            // to advance the client's own countdown while the server had nothing to
-            // extend, so the two drifted until the OSD was rebuilt.
+            // No timer, an invalid amount, or a timer that had already ended and was
+            // stopped instead of revived.
             return NotFound("Sleep timer could not be extended.");
         }
 
         // The manager caps the result, so the client follows this end time instead of
         // adding the minutes to its own countdown.
-        var extended = _timerManager.GetTimer(sessionId);
         return Ok(new
         {
             message = $"Sleep timer extended by {request.AdditionalMinutes} minutes",
-            endTime = extended?.EndTime.ToString("o")
+            endTime = newEnd.Value.ToString("o")
         });
     }
 
