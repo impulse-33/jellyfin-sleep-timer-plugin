@@ -410,8 +410,9 @@ public class SleepTimerManager : IDisposable
 
         if (newEnd == null)
         {
-            // Advance dropped it: the resume grace elapsed while it was interrupted.
-            _logger.LogWarning("Extend requested for session {SessionId} after its timer ended", sessionId);
+            // Advance dropped it: the resume grace elapsed while it was interrupted, so
+            // there was nothing left to extend.
+            _logger.LogWarning("Extend requested for session {SessionId} after its timer had ended", sessionId);
             return null;
         }
 

@@ -52,6 +52,7 @@
     var mutationObserver = null;          // MutationObserver for OSD detection
     var fadeInterval = null;              // backstop interval handle for the volume fade
     var popupInterval = null;             // countdown interval of the "still watching?" dialog
+    var dialogGeneration = 0;             // bumped when a dialog is dismissed; stale reads compare it
     var fadeStartMs = null;               // wall-clock start of the fade (epoch ms)
     var fadeTotalMs = null;               // total fade length (ms)
     var fadeStartVolume = null;           // volume the fade begins from
@@ -169,7 +170,11 @@
                     // Server has an active timer — sync to it
                     sleepTimerEnd = new Date(data.EndTime).getTime();
                     currentSessionId = data.SessionId;
-                    popupShown = false;
+
+                    // A dialog and a fade on this device belong to a timer the server no
+                    // longer reports as pending (an OSD rebuild after an extend from
+                    // another device): dismiss them instead of letting the ramp run on.
+                    dismissDialog();
                     startCountdown();
                     console.log('[SleepTimer] Synced from server: ' + data.RemainingSeconds + 's remaining, session ' + data.SessionId);
                 } else if (data && data.State === 'PopupPending' && data.PopupRemainingSeconds > 0) {
@@ -510,18 +515,13 @@
         })
         .then(function(data) {
             if (data && data.sessionId) currentSessionId = data.sessionId;
-            // A retry left over from the previous countdown must not outlive it: it
-            // would give up against this new timer and tear its countdown down.
-            if (expiryRetryTimer) {
-                clearTimeout(expiryRetryTimer);
-                expiryRetryTimer = null;
-            }
             sleepTimerEnd = data && data.endTime
                 ? new Date(data.endTime).getTime()
                 : Date.now() + minutes * 60 * 1000;
 
             // A dialog left over from the timer this one replaces has nothing to say now —
             // and any fade it started has to end with it, or the new timer plays muted.
+            // This also drops a pending expiry retry, so the ordering above does not matter.
             dismissDialog();
             startCountdown();
             updateOsdCountdown(minutes * 60);
@@ -600,7 +600,6 @@
             // timer has ended".
             dismissDialog();
             sleepTimerEnd = null;
-            popupShown = false;
             if (sleepTimerInterval) {
                 clearInterval(sleepTimerInterval);
                 sleepTimerInterval = null;
@@ -663,6 +662,7 @@
     function promptExpiry(token, until, slow) {
         token = (token === undefined) ? sleepTimerEnd : token;
         until = until || Date.now() + EXPIRY_WAIT_MS;
+        var generation = dialogGeneration;
 
         if (expiryRetryTimer) {
             clearTimeout(expiryRetryTimer);
@@ -677,6 +677,10 @@
 
         apiGet('/SleepTimer/TimerByUser/' + userId)
             .then(function(data) {
+                // The dialog this read was for has been dismissed while the request was
+                // in flight (extend, cancel, new timer): the answer is no longer wanted.
+                if (generation !== dialogGeneration) return;
+
                 if (data && data.State === 'PopupPending' && data.PopupRemainingSeconds > 0) {
                     // Keep the session this countdown belongs to. With two devices armed
                     // for one user, adopting whatever TimerByUser answers with would aim
@@ -770,7 +774,10 @@
         popupShown = false;
         restoreVolume();
 
-        // An expiry read that is still retrying belongs to the dialog that just went away.
+        // A read that is still in flight belongs to the dialog that just went away: bump
+        // the generation so its response cannot arm a fresh retry or open a new dialog
+        // for whatever the server reports by the time it lands.
+        dialogGeneration++;
         if (expiryRetryTimer) {
             clearTimeout(expiryRetryTimer);
             expiryRetryTimer = null;

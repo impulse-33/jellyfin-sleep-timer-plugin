@@ -369,18 +369,24 @@
                     }
 
                     function notify(message) {
-                        var handled = false;
+                        var shown = false;
+
                         if (window.require) {
                             try {
                                 window.require(['toast'], function(toast) {
-                                    handled = true;
+                                    // The fallback may already have drawn it (module load
+                                    // slower than the timer below).
+                                    if (shown) return;
+                                    shown = true;
                                     toast(message);
                                 });
                             } catch (e) { /* module unavailable */ }
                         }
 
                         setTimeout(function() {
-                            if (!handled) showPlainToast(message);
+                            if (shown) return;
+                            shown = true;
+                            showPlainToast(message);
                         }, 500);
                     }
 

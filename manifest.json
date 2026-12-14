@@ -8,6 +8,14 @@
         "category": "General",
         "versions": [
             {
+                "version": "2.2.0.0",
+                "changelog": "A timer that survives the binge: when an episode ends and the next one starts, the timer keeps running and is only dropped if playback does not come back. Each device gets its own timer, so setting one on the phone no longer overwrites the TV's, and a timer an administrator sets on someone's session belongs to that user. Extends are capped at 24 hours and the player follows the end time the server reports. The player no longer leaves a countdown or a dialog behind after a cancel, an extend or a stopped playback, the volume fade is undone when a timer is extended or replaced, and toasts stay visible in fullscreen. The injected loader works behind a reverse-proxy base path and with compression in front of Jellyfin, a read exactly at the expiry moment no longer reports a stale state, and configuration is clamped server-side. Requires Jellyfin 12.4.",
+                "targetAbi": "12.4.0.0",
+                "sourceUrl": "https://github.com/impulse-33/jellyfin-sleep-timer-plugin/releases/download/v2.2.0/sleep-timer-2.2.0.zip",
+                "checksum": "6431fb27a37dcfc3a9467432d3427430",
+                "timestamp": "2026-12-14T23:57:44Z"
+            },
+            {
                 "version": "2.1.1.0",
                 "changelog": "Timers end properly: \"Stop Now\" terminates the timer instead of leaving it armed for a second Stop at the popup deadline, and a timer is dropped when playback stops or the session ends, so a timer set before you stop watching can no longer fire at whatever plays later. No more phantom \"Are you still watching?\" dialogs on page load, after a cancel from another device, or after a server restart. The popup and settings panel are visible in fullscreen, and the OSD button survives player rebuilds. Installs served under a base path load the script again, and compressed dashboard pages are no longer corrupted. Security: every endpoint now acts on the authenticated caller and rejects other users' sessions; the timer list is administrator-only. Timers are capped at 24 hours.",
                 "targetAbi": "12.0.0.0",

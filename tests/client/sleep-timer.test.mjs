@@ -309,6 +309,61 @@ test('cancelling from the panel closes the dialog it belongs to', async () => {
   assert.equal(client.counts().popup, 0, 'nothing reappears afterwards');
 });
 
+test('a response that lands after the dialog was dismissed does not reopen it', async () => {
+  // An expiry read in flight when the viewer extends: its answer belongs to the dialog
+  // that just went away, so it must not open a new one (the generation guard).
+  let running = false;
+  let gate = null;
+
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) {
+        running = true;
+        return started(now, call.body.DurationMinutes);
+      }
+      if (call.method === 'POST' && call.path === '/SleepTimer/Extend') {
+        return { status: 200, body: { message: 'extended', endTime: new Date(now + 15 * MINUTE).toISOString() } };
+      }
+      if (isTimerByUser(call)) {
+        if (!running) return { status: 404 };
+        if (gate) {
+          const held = gate;
+          gate = null;
+          return held;
+        }
+        return {
+          status: 200,
+          body: { SessionId: 's1', State: 'PopupPending', RemainingSeconds: 0, PopupRemainingSeconds: 30, FadeDurationSeconds: 0 },
+        };
+      }
+      return { status: 404 };
+    },
+  });
+
+  await client.startTimer(15);
+
+  // Hold the expiry read open.
+  let release;
+  gate = new Promise((resolve) => { release = resolve; });
+  await client.advance(15 * MINUTE + 1000); // countdown zero -> promptExpiry, GET held
+  assert.equal(client.counts().popup, 0, 'no dialog until the server answers');
+
+  // Viewer extends while that read is in flight.
+  client.document.querySelector('.btnSleepTimer').click();
+  await client.flush();
+  client.document.getElementById('stAdd15').click();
+  await client.flush();
+  await client.flush();
+  assert.notEqual(client.counts().osdText, '', 'the extend re-armed the countdown');
+
+  // The stale answer arrives: it must be ignored.
+  release({ status: 200, body: { SessionId: 's1', State: 'PopupPending', RemainingSeconds: 0, PopupRemainingSeconds: 30 } });
+  await client.flush();
+  await client.flush();
+
+  assert.equal(client.counts().popup, 0, 'the late answer does not reopen the dialog');
+});
+
 test('a timer started while the expiry request is in flight survives', async () => {
   // The old countdown's request lands after the viewer started a new timer. Its
   // verdict belongs to the old countdown and must not tear the new one down.

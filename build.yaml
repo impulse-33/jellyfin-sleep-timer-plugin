@@ -1,8 +1,8 @@
 ---
 name: "Sleep Timer"
 guid: "a3f1c7d2-8e4b-4f6a-9c1d-2b5e8a7f3d60"
-version: "2.1.1.0"
-targetAbi: "12.0.0.0"
+version: "2.2.0.0"
+targetAbi: "12.4.0.0"
 framework: "net10.0"
 overview: "Sleep timer for Jellyfin playback"
 description: >
@@ -14,14 +14,18 @@ owner: "Shane"
 artifacts:
   - "Jellyfin.Plugin.SleepTimer.dll"
 changelog: >
-  Timers now end the way they should: "Stop Now" terminates the timer instead
-  of leaving it armed for a second Stop at the popup deadline, and a timer is
-  dropped when playback stops or the session ends, so a timer set before you
-  stop watching can no longer fire at whatever plays later. No more phantom
-  "Are you still watching?" dialogs on page load, after a cancel from another
-  device, or after a server restart. The popup and settings panel are now
-  visible in fullscreen, and the OSD button survives player rebuilds.
-  Installs served under a base path no longer fail to load the script, and
-  compressed dashboard pages are no longer corrupted. Security: every endpoint
-  now acts on the authenticated caller and rejects other users' sessions, and
-  the timer list is administrator-only. Timers are capped at 24 hours.
+  A timer that survives the binge: when an episode ends and the next one starts,
+  the timer keeps running instead of being dropped, and it is only discarded if
+  playback does not come back. Each device now gets its own timer, so setting one
+  on the phone no longer overwrites the TV's, and a timer an administrator sets
+  on someone's session belongs to that user and can be cancelled from their own
+  player. Extends are capped at 24 hours and the player follows the end time the
+  server reports, so a capped extend no longer drifts. The player no longer
+  leaves a countdown or a dialog behind after a cancel, an extend or a stopped
+  playback, the volume fade is undone when a timer is extended or replaced, and
+  toasts stay visible in fullscreen. The injected loader works behind a reverse
+  proxy base path and with a compression middleware in front of Jellyfin, and a
+  read exactly at the expiry moment no longer reports a stale state.
+  Configuration is clamped server-side (grace period 0-300 s) and the popup
+  countdown is now shown from the configured grace period rather than a fixed
+  minute. Requires Jellyfin 12.4.

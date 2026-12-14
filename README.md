@@ -18,7 +18,7 @@ A sleep timer plugin for [Jellyfin](https://jellyfin.org/) that stops media play
 
 ## Requirements
 
-- **Jellyfin 12.0+** (targets .NET 10, ABI 12.0.0.0)
+- **Jellyfin 12.4+** (built against the 12.4.0 packages, .NET 10, ABI 12.4.0.0)
 - Works with the Jellyfin web client
 - Player button requires per-device installation (see below)
 - Tested on Chrome, Firefox, Safari, and Edge
@@ -57,7 +57,7 @@ https://raw.githubusercontent.com/impulse-33/jellyfin-sleep-timer-plugin/main/ma
 Requirements:
 
 - [.NET 10 SDK](https://dotnet.microsoft.com/download/dotnet/10.0)
-- Jellyfin 12.0+ (for testing)
+- Jellyfin 12.4+ (for testing)
 
 ```bash
 git clone https://github.com/impulse-33/jellyfin-sleep-timer-plugin.git
