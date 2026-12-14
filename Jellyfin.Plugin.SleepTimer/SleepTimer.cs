@@ -26,7 +26,8 @@ public class SleepTimer
     public Guid UserId { get; set; }
 
     /// <summary>
-    /// When the timer was started (UTC).
+    /// When the timer was started (UTC). Orders a user's timers newest-first when several
+    /// devices have one each.
     /// </summary>
     public DateTime StartTime { get; set; }
 
@@ -35,11 +36,6 @@ public class SleepTimer
     /// this against the manager's clock.
     /// </summary>
     public DateTime EndTime { get; set; }
-
-    /// <summary>
-    /// Original requested duration in minutes.
-    /// </summary>
-    public int DurationMinutes { get; set; }
 
     /// <summary>
     /// Current lifecycle state. See <see cref="SleepTimerState"/>.

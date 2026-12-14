@@ -51,6 +51,7 @@
     var syncedFromServer = false;         // guard so syncFromServer runs once
     var mutationObserver = null;          // MutationObserver for OSD detection
     var fadeInterval = null;              // backstop interval handle for the volume fade
+    var popupInterval = null;             // countdown interval of the "still watching?" dialog
     var fadeStartMs = null;               // wall-clock start of the fade (epoch ms)
     var fadeTotalMs = null;               // total fade length (ms)
     var fadeStartVolume = null;           // volume the fade begins from
@@ -181,8 +182,9 @@
                 }
             })
             .catch(function(e) {
-                // 404 means no timer — that's fine
-                if (e.message && e.message.indexOf('404') === -1) {
+                // 404 means the server has no timer for this user: that is an answer, not
+                // a failure. Anything else is worth a line in the console.
+                if (!(e && e.status === 404)) {
                     console.error('[SleepTimer] Sync error:', e);
                 }
             });
@@ -398,7 +400,7 @@
         panel.innerHTML = [
             '<div style="font-size:1.2rem;font-weight:600;margin-bottom:16px;color:#fff;display:flex;justify-content:space-between;align-items:center">',
                 '<span>Sleep Timer</span>',
-                activeTimer > 0
+                activeTimer >= 0 && sleepTimerEnd
                     ? '<span id="sleepTimerCountdown" style="font-size:1rem;color:#0084ff">' + formatTime(activeTimer) + '</span>'
                     : '',
             '</div>',
@@ -414,7 +416,7 @@
                 '</div>',
             '</div>',
 
-            '<div id="stActiveControls" style="display:' + (activeTimer > 0 ? 'block' : 'none') + ';margin-bottom:12px;padding-top:12px;border-top:1px solid #333">',
+            '<div id="stActiveControls" style="display:' + (sleepTimerEnd ? 'block' : 'none') + ';margin-bottom:12px;padding-top:12px;border-top:1px solid #333">',
                 '<div style="display:flex">',
                     '<button id="stAdd5" style="flex:1;padding:8px;background:#1a1a1a;color:#ddd;border:1px solid #333;border-radius:6px;cursor:pointer;margin-right:8px">+5m</button>',
                     '<button id="stAdd15" style="flex:1;padding:8px;background:#1a1a1a;color:#ddd;border:1px solid #333;border-radius:6px;cursor:pointer;margin-right:8px">+15m</button>',
@@ -444,8 +446,10 @@
             });
         }
 
-        // Active timer controls — call server API to extend/cancel
-        if (activeTimer > 0) {
+        // Active timer controls — call server API to extend/cancel. Bound whenever a
+        // timer exists, including one that has already fired: the dialog covers the
+        // player, not the panel, and "+15m" is the natural answer to "still watching?".
+        if (sleepTimerEnd) {
             document.getElementById('stAdd5').addEventListener('click', function(e) {
                 e.stopPropagation();
                 cancelAutoClose();
@@ -746,8 +750,15 @@
         var existing = document.getElementById('sleepTimerPopup');
         if (existing) existing.remove();
 
+        // A re-shown dialog must not leave the previous one's countdown running: it
+        // would keep decrementing a detached node and its timeout would fire a second
+        // "popup expired" handling against whatever is on screen by then.
+        if (popupInterval) {
+            clearInterval(popupInterval);
+            popupInterval = null;
+        }
+
         var remaining = (secondsRemaining === null || secondsRemaining === undefined) ? 60 : secondsRemaining;
-        var popupInterval = null;
 
         var popup = document.createElement('div');
         popup.id = 'sleepTimerPopup';
@@ -782,17 +793,20 @@
         // Same fullscreen rule as the panel: mount where the viewer can actually see it.
         (document.fullscreenElement || document.body).appendChild(popup);
 
-        // Begin the volume fade (if the server says one is active).
-        // The fade runs in parallel with the countdown so audio is already
-        // gone by the time playback stops.
-        if (fadeSeconds && fadeSeconds > 0) {
+        // Begin the volume fade (if the server says one is active), unless one is
+        // already running: re-showing the dialog mid-fade would otherwise jump the
+        // volume back up and start the ramp again.
+        if (fadeSeconds && fadeSeconds > 0 && !fadeInterval && !fadeTimeUpdateHandler) {
             startVolumeFade(fadeSeconds);
         }
 
         // Removes the dialog and stops its countdown. The caller decides whether the
         // timer itself should end; this only tears down the UI.
         function closePopup() {
-            if (popupInterval) clearInterval(popupInterval);
+            if (popupInterval) {
+                clearInterval(popupInterval);
+                popupInterval = null;
+            }
             var p = document.getElementById('sleepTimerPopup');
             if (p) p.remove();
         }
@@ -1039,7 +1053,9 @@
             'transition:opacity 0.3s'
         ].join(';');
         t.textContent = msg;
-        document.body.appendChild(t);
+        // Same fullscreen rule as the panel and the dialog: body-level nodes are
+        // invisible while the player is fullscreened.
+        (document.fullscreenElement || document.body).appendChild(t);
         setTimeout(function() {
             t.style.opacity = '0';
             setTimeout(function() { t.remove(); }, 300);

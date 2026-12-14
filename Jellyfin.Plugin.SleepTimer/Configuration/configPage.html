@@ -4,7 +4,10 @@
         <meta charset="utf-8" />
     </head>
     <body>
-        <div id="SleepTimerConfigPage" data-role="page" class="page type-interior pluginConfigurationPage" data-require="emby-input,emby-button,emby-select,emby-checkbox,emby-linkbutton">
+        <!-- Plain HTML controls styled by the page itself: no emby-* modules to load.
+             The old data-require list named 10.x modules that Jellyfin 12 does not ship,
+             and a failed require can leave the page blank. -->
+        <div id="SleepTimerConfigPage" data-role="page" class="page type-interior pluginConfigurationPage">
             <div data-role="content">
                 <style>
                     #SleepTimerConfigPage .sleepTimerContainer {
@@ -136,8 +139,9 @@
                         <p class="sleepTimerInfo">
                             The sleep timer adds a button to the video player OSD next to the subtitle button.
                             Click it to set a duration that stops playback automatically.
-                            When the timer reaches zero, an "Are you still watching?" dialog appears --
-                            playback only stops if the dialog is dismissed or ignored.
+                            When the timer reaches zero, an "Are you still watching?" dialog appears with a
+                            countdown. "Continue Watching" cancels the timer; "Stop Now" stops playback at
+                            once; if nobody answers, the server stops playback when the countdown ends.
                         </p>
                     </div>
 
@@ -166,12 +170,6 @@
                                 Fade volume out before stopping
                             </label>
                             <div class="sleepTimerInfo">When enabled, volume ramps down to zero over the popup grace period above, finishing just before playback stops. Your original volume is restored afterwards so the next session is not left muted. Requires the dialog to be enabled.</div>
-                        </div>
-
-                        <div class="sleepTimerField">
-                            <label for="defaultDuration">Default duration (minutes)</label>
-                            <input type="number" id="defaultDuration" min="1" max="480" step="5" value="30" />
-                            <div class="sleepTimerInfo">Used as the starting value when setting a timer. The player always sends an explicit duration.</div>
                         </div>
 
                         <div class="sleepTimerBtnRow">
@@ -247,8 +245,6 @@
                                 (cfg.EnablePopup !== false);
                             document.getElementById('enableVolumeFade').checked =
                                 (cfg.EnableVolumeFade === true);
-                            document.getElementById('defaultDuration').value =
-                                (cfg.DefaultDurationMinutes !== undefined) ? cfg.DefaultDurationMinutes : 30;
                         })
                         .catch(function(e) {
                             console.error('[SleepTimer] Failed to load server config:', e);
@@ -264,16 +260,11 @@
                         if (isNaN(grace) || grace < 0) grace = 0;
                         if (grace > 300) grace = 300;
 
-                        var duration = parseInt(document.getElementById('defaultDuration').value, 10);
-                        if (isNaN(duration) || duration < 1) duration = 30;
-                        if (duration > 480) duration = 480;
-
                         // Field names must match PluginConfiguration property names exactly
                         var body = {
                             PopupGracePeriodSeconds: grace,
                             EnablePopup: document.getElementById('enablePopup').checked,
-                            EnableVolumeFade: document.getElementById('enableVolumeFade').checked,
-                            DefaultDurationMinutes: duration
+                            EnableVolumeFade: document.getElementById('enableVolumeFade').checked
                         };
 
                         var base = getApiBase();
@@ -363,18 +354,31 @@
                         localStorage.removeItem(INJECT_KEY);
                     }
 
-                    // Shows a Jellyfin toast if available
+                    // Shows a toast. Jellyfin's module loader is the nicest option, but it
+                    // is not always present (older dashboards, strict CSP): fall back to a
+                    // plain element so the button never looks dead.
                     function notify(message) {
                         if (window.require) {
                             try {
                                 window.require(['toast'], function(toast) { toast(message); });
+                                return;
                             } catch (e) { /* toast module unavailable */ }
                         }
+
+                        var t = document.createElement('div');
+                        t.textContent = message;
+                        t.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%);' +
+                            'background:rgba(0,0,0,0.85);color:#fff;padding:10px 20px;border-radius:6px;' +
+                            'z-index:10001;font-size:0.95rem';
+                        document.body.appendChild(t);
+                        setTimeout(function() { t.remove(); }, 2500);
                     }
 
-                    // Wire up button listeners. Retries on setTimeout if the DOM
-                    // isn't ready yet.
+                    // Wire up button listeners once the DOM has the elements. Bounded:
+                    // an element that never appears (a renamed id, a host page change)
+                    // must not leave a timer running for the life of the tab.
                     var listenersBound = false;
+                    var initAttempts = 0;
 
                     function initButtons() {
                         var installBtn = document.getElementById('installBtn');
@@ -382,6 +386,10 @@
                         var saveBtn = document.getElementById('saveConfigBtn');
 
                         if (!installBtn || !uninstallBtn || !saveBtn) {
+                            if (++initAttempts > 50) {
+                                console.error('[SleepTimer] Configuration controls never appeared; giving up.');
+                                return;
+                            }
                             setTimeout(initButtons, 100);
                             return;
                         }

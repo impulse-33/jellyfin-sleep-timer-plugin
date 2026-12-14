@@ -140,6 +140,45 @@ test('an extend follows the end time the server returns', async () => {
   assert.match(client.counts().osdText, /2:0\d$/, `countdown follows the server end time (saw ${client.counts().osdText})`);
 });
 
+test('the panel can extend a timer that has already fired', async () => {
+  // The dialog covers the player, not the panel, and "+15m" is the natural answer to
+  // "still watching?". The controls used to be bound only while the countdown was above
+  // zero, so on a pending timer they did nothing at all.
+  let running = false;
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) {
+        running = true;
+        return started(now, call.body.DurationMinutes);
+      }
+      if (call.method === 'POST' && call.path === '/SleepTimer/Extend') {
+        return { status: 200, body: { message: 'extended', endTime: new Date(now + 15 * MINUTE).toISOString() } };
+      }
+      if (isTimerByUser(call)) {
+        if (!running) return { status: 404 };
+        return {
+          status: 200,
+          body: { SessionId: 's1', State: 'PopupPending', RemainingSeconds: 0, PopupRemainingSeconds: 30, FadeDurationSeconds: 0 },
+        };
+      }
+      return { status: 404 };
+    },
+  });
+
+  await client.startTimer(15);
+  await client.advance(15 * MINUTE + 1000);
+  assert.equal(client.counts().popup, 1, 'dialog is up');
+
+  client.document.querySelector('.btnSleepTimer').click();
+  await client.flush();
+  client.document.getElementById('stAdd15').click();
+  await client.flush();
+  await client.flush();
+
+  assert.equal(client.counts().popup, 0, 'the dialog closes once the timer is extended');
+  assert.match(client.counts().osdText, /1[45]:\d\d$/, `countdown is back (saw ${client.counts().osdText})`);
+});
+
 test('a timer started while the expiry request is in flight survives', async () => {
   // The old countdown's request lands after the viewer started a new timer. Its
   // verdict belongs to the old countdown and must not tear the new one down.

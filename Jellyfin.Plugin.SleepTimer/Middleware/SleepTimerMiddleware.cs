@@ -291,8 +291,10 @@ public class SleepTimerMiddleware
     }
 
     /// <summary>
-    /// Matches the known web-client entry paths: the root document and the SPA
-    /// fallback routes that Jellyfin serves as HTML.
+    /// Matches the known web-client entry paths: the root document, /web/, and the
+    /// paths a client-side route leaves in the address bar. Jellyfin 12 has no
+    /// server-side fallback, so a deep link like /web/movies only reaches this code if
+    /// a proxy or the host answers it with the index document.
     /// </summary>
     /// <param name="local">Path with any base URL already removed.</param>
     /// <returns>True when the path is an HTML entry point.</returns>
@@ -312,8 +314,10 @@ public class SleepTimerMiddleware
             return true;
         }
 
-        // Jellyfin 12.x SPA fallback: /web/<route> without an extension is served as
-        // index HTML. Skip API calls and the plugin's own configuration page.
+        // Deep links: /web/<route> without a file extension. Jellyfin's own pipeline
+        // answers these with the index document only when something in front of it does
+        // (a reverse proxy rewrite), so this is a best-effort match, not a host feature.
+        // API calls and the plugin's own configuration page are excluded.
         if (!local.StartsWith("/web/", StringComparison.OrdinalIgnoreCase))
         {
             return false;

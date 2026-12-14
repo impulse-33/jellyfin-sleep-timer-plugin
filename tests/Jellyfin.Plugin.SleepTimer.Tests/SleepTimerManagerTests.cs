@@ -45,7 +45,6 @@ public class SleepTimerManagerTests : IDisposable
 
         Assert.NotNull(manager.GetTimer("s1"));
         Assert.Equal(SleepTimerState.Running, timer!.State);
-        Assert.Equal(30, timer.DurationMinutes);
         Assert.Equal(Now.AddMinutes(30), timer.EndTime);
     }
 
@@ -69,7 +68,7 @@ public class SleepTimerManagerTests : IDisposable
 
         manager.StartTimer("s1", Guid.NewGuid(), 45);
 
-        Assert.Equal(45, manager.GetTimer("s1")!.DurationMinutes);
+        Assert.Equal(Now.AddMinutes(45), manager.GetTimer("s1")!.EndTime);
         Assert.Single(manager.GetAllTimers());
     }
 

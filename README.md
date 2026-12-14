@@ -7,11 +7,11 @@ A sleep timer plugin for [Jellyfin](https://jellyfin.org/) that stops media play
 - Preset durations: 15m, 30m, 45m, 1h, 1.5h, 2h
 - OSD countdown display: Live countdown next to the bedtime button in the player — always visible while a timer is running
 - One-click clear: Clear button (X) next to the countdown stops the timer without navigating into the panel
-- "Are you still watching?" popup: When the timer hits zero, a centered dialog appears with a 60-second countdown. Playback only stops if you don't respond or click "Stop Now". Click "Continue Watching" to dismiss and keep playing.
+- "Are you still watching?" popup: When the timer hits zero, a centered dialog appears with a countdown of the configured grace period. "Continue Watching" cancels the timer, "Stop Now" stops playback immediately, and if nobody answers the server stops playback when the countdown ends.
 - Extend on the fly: Add +5m, +15m, or +30m to a running timer without restarting it
 - Cancel anytime: One-click cancel from the sleep timer panel or the OSD clear button
 - Per-device install/uninstall: Install and uninstall the player button directly from the plugin config page
-- Server-side persistence: The sleep timer button survives server restarts and page reloads automatically via middleware injection
+- Automatic injection: The middleware adds the loader to the web client's index page, so the button follows page reloads without a manual install per reload. Timer state itself lives in the server's memory and does not survive a server restart.
 - Cross-browser compatible: Works on Chrome, Firefox, Safari, and Edge
 - Configurable grace period: Server-side config for popup grace period duration and enable/disable popup entirely
 - Dashboard config page: Plugin configuration page
@@ -105,9 +105,9 @@ When the timer reaches zero, an "Are you still watching?" popup appears with a 6
 
 Server-side configuration is available under **Dashboard > Plugins > Sleep Timer**:
 
-- **Default Duration:** Default timer duration in minutes (informational)
-- **Popup Grace Period:** How long (in seconds) the popup stays before auto-stopping. Set to 0 to disable the popup entirely
+- **Popup Grace Period:** How long (in seconds) the popup stays before auto-stopping (0-300). Set to 0 to disable the popup entirely
 - **Enable Popup:** Toggle the "Are you still watching?" popup on/off. When disabled, playback stops immediately when the timer expires
+- **Fade volume out:** Ramps the volume down over the grace period before playback stops
 
 ## API Endpoints
 
@@ -115,7 +115,7 @@ The plugin exposes REST endpoints under `/SleepTimer/`:
 
 | Method | Endpoint | Description |
 |--------|----------|-------------|
-| GET | `/SleepTimer/Timers` | List all active timers |
+| GET | `/SleepTimer/Timers` | List all active timers (administrators only) |
 | GET | `/SleepTimer/Timer/{sessionId}` | Get timer for a specific session |
 | GET | `/SleepTimer/TimerByUser/{userId}` | Get timer for a user (used by client on page load) |
 | POST | `/SleepTimer/Start` | Start a sleep timer |
@@ -141,13 +141,17 @@ POST /SleepTimer/PopupResponse
 }
 ```
 
-Action can be "continue" (user dismissed the popup, keep playing) or "stop" (user clicked Stop Now or popup timed out).
+Action can be "continue" (user dismissed the popup, keep playing) or "stop" (user clicked Stop Now). A popup that is simply ignored needs no report: the server stops playback itself when the grace period ends.
+
+Every endpoint acts on the authenticated caller. `UserId` is accepted in request bodies for older clients and ignored.
 
 ## Architecture
 
-The server is the source of truth for timer state. The client calls the API for every action (start, extend, cancel, popup response). When the timer reaches zero, the server transitions to a PopupPending state and waits up to 60 seconds (configurable) for the client to report the user's response. If the client never responds (closed tab, crashed, page refresh), the server stops playback as a fallback.
+The server is the source of truth for timer state. The client calls the API for every action (start, extend, cancel, popup response). When the timer reaches zero, the server transitions to a PopupPending state and waits for the configured grace period (default 60 s) for the client to report the user's response. If the client never responds (closed tab, crashed, page refresh), the server stops playback as a fallback.
 
-On page load, the client syncs with the server via `GET /SleepTimer/TimerByUser/{userId}` — if a timer is already running, it resumes the countdown from the server's EndTime. This means refreshing the page no longer loses your timer.
+A timer belongs to one session and one device. Starting a timer picks the caller's playing session on the device that made the request, so a user watching on a phone and a TV can hold a timer on each; `TimerByUser` answers with the caller's own device first.
+
+On page load, the client syncs with the server via `GET /SleepTimer/TimerByUser/{userId}` — if a timer is already running, it resumes the countdown from the server's EndTime. This means refreshing the page no longer loses your timer. Episode changes report a stop and a start within seconds; the timer survives that pair (a 15-second grace) rather than being dropped.
 
 ## Limitations
 

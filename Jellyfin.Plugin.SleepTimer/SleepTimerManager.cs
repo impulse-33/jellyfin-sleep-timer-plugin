@@ -228,7 +228,6 @@ public class SleepTimerManager : IDisposable
             timer.DeviceId = deviceId;
             timer.StartTime = now;
             timer.EndTime = now.AddMinutes(durationMinutes);
-            timer.DurationMinutes = durationMinutes;
             timer.State = SleepTimerState.Running;
             timer.InterruptedAt = null;
 
