@@ -552,15 +552,26 @@
                 sleepTimerEnd += minutes * 60 * 1000;
             }
 
-            if (sleepTimerEnd) {
-                // An extend that lands after the countdown reached zero (the expiry
-                // request is in flight) has no interval left to render it.
-                if (!sleepTimerInterval && !popupShown) {
-                    startCountdown();
-                    updateOsdCountdown(Math.max(0, Math.round((sleepTimerEnd - Date.now()) / 1000)));
-                }
+            if (!sleepTimerEnd) {
+                notify('Sleep timer extended');
+                return;
             }
-            notify('Sleep timer extended by ' + minutes + 'm');
+
+            // An extended timer is running again on the server, so a dialog still on
+            // screen is describing a timer that no longer exists: close it, put the
+            // volume back if a fade had started, and count down to the new end.
+            var popup = document.getElementById('sleepTimerPopup');
+            if (popup) popup.remove();
+            popupShown = false;
+            restoreVolume();
+
+            if (!sleepTimerInterval) {
+                startCountdown();
+            }
+
+            var remaining = Math.max(0, Math.round((sleepTimerEnd - Date.now()) / 1000));
+            updateOsdCountdown(remaining);
+            notify('Sleep timer extended to ' + formatTime(remaining));
         })
         .catch(function(e) {
             console.error('[SleepTimer] Extend failed:', e);

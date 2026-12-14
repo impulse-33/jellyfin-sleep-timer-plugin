@@ -105,6 +105,41 @@ test('a timer the server no longer has is torn down without a dialog', async () 
   assert.equal(client.calls.length, before, 'polling stops once the countdown is torn down');
 });
 
+test('an extend follows the end time the server returns', async () => {
+  // The server caps extends, so the client must adopt the end time from the response
+  // instead of adding the requested minutes to its own countdown.
+  let running = false;
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) {
+        running = true;
+        return started(now, call.body.DurationMinutes);
+      }
+      if (call.method === 'POST' && call.path === '/SleepTimer/Extend') {
+        return { status: 200, body: { message: 'extended', endTime: new Date(now + 2 * MINUTE).toISOString() } };
+      }
+      if (isTimerByUser(call)) {
+        if (!running) return { status: 404 };
+        return {
+          status: 200,
+          body: { SessionId: 's1', State: 'Running', RemainingSeconds: 1800, EndTime: new Date(now + 30 * MINUTE).toISOString() },
+        };
+      }
+      return { status: 404 };
+    },
+  });
+
+  await client.startTimer(30);
+  await client.advance(MINUTE);
+  client.document.querySelector('.btnSleepTimer').click();
+  await client.flush();
+  client.document.getElementById('stAdd15').click();
+  await client.flush();
+  await client.flush();
+
+  assert.match(client.counts().osdText, /2:0\d$/, `countdown follows the server end time (saw ${client.counts().osdText})`);
+});
+
 test('a timer started while the expiry request is in flight survives', async () => {
   // The old countdown's request lands after the viewer started a new timer. Its
   // verdict belongs to the old countdown and must not tear the new one down.

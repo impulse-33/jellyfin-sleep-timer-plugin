@@ -36,10 +36,10 @@ public class SleepTimerService : ControllerBase
     private const string AdministratorRole = "Administrator";
 
     /// <summary>
-    /// Longest timer accepted, in minutes. Keeps DateTime.AddMinutes away from
-    /// overflow and stops a caller arming a timer for days.
+    /// Longest timer accepted, in minutes. Same value the manager enforces: one
+    /// constant, so the request check cannot drift from the timer it guards.
     /// </summary>
-    private const int MaxDurationMinutes = 1440;
+    private const int MaxDurationMinutes = SleepTimerManager.MaxDurationMinutes;
 
     private readonly ISessionManager _sessionManager;
     private readonly SleepTimerManager _timerManager;
@@ -211,10 +211,13 @@ public class SleepTimerService : ControllerBase
         var candidates = _timerManager.GetAllTimers(now).Where(t => t.UserId == uid).ToList();
         var deviceId = CallerDeviceId();
 
-        // The caller's own device wins. The fallback — the most recently started timer —
-        // is only reached when the request carries no device id or the timer predates it.
-        var timer = candidates.FirstOrDefault(t => !string.IsNullOrEmpty(deviceId) && t.DeviceId == deviceId)
-                    ?? candidates.OrderByDescending(t => t.StartTime).FirstOrDefault();
+        // The caller's own device wins, newest first within each tier. The second tier —
+        // the most recently started timer on any of their devices — is only reached when
+        // the request carries no device id or the timer was started elsewhere.
+        var timer = candidates
+            .OrderByDescending(t => !string.IsNullOrEmpty(deviceId) && t.DeviceId == deviceId)
+            .ThenByDescending(t => t.StartTime)
+            .FirstOrDefault();
         if (timer == null)
         {
             return NotFound();
@@ -267,8 +270,10 @@ public class SleepTimerService : ControllerBase
 
         // The owner is the user the session belongs to, not the caller: a timer an
         // administrator starts on someone else's session is that user's timer, so the
-        // viewer can see and cancel it from their own player.
-        var started = _timerManager.StartTimer(session.Id, session.UserId, CallerDeviceId() ?? string.Empty, request.DurationMinutes);
+        // viewer can see and cancel it from their own player. The device follows the
+        // session for the same reason — the caller may be on a different one.
+        var deviceId = string.IsNullOrEmpty(session.DeviceId) ? CallerDeviceId() ?? string.Empty : session.DeviceId;
+        var started = _timerManager.StartTimer(session.Id, session.UserId, request.DurationMinutes, deviceId);
         if (started == null)
         {
             // Unreachable after the range check above; the manager's cap and the

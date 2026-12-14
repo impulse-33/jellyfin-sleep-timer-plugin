@@ -255,6 +255,31 @@ public class SleepTimerServiceTests
     }
 
     [Fact]
+    public void Start_on_another_users_session_records_that_sessions_device()
+    {
+        // The admin is on admin-pc, but the timer belongs to the TV session: the viewer's
+        // own player has to be the device that finds it again.
+        var tv = _fake.AddSession(userId: _alice, deviceId: "tv", playing: true);
+        Assert.Equal(200, Create(_bob, admin: true, deviceId: "admin-pc").StartTimer(Start(30, tv.Id)).Status());
+
+        var onTv = Create(_alice, deviceId: "tv").GetTimerByUser(_alice.ToString());
+        Assert.Equal("tv", onTv.Fields()["DeviceId"]);
+        Assert.Equal(tv.Id, onTv.Fields()["SessionId"]);
+    }
+
+    [Fact]
+    public void A_caller_without_a_device_claim_still_gets_the_most_recent_session()
+    {
+        _fake.AddSession(userId: _alice, deviceId: "tv", playing: true, lastActivity: DateTime.UtcNow.AddMinutes(-5));
+        var recent = _fake.AddSession(userId: _alice, deviceId: "tablet", playing: true);
+
+        var result = Create(_alice, deviceId: string.Empty).StartTimer(Start(30));
+
+        Assert.Equal(200, result.Status());
+        Assert.Equal(recent.Id, result.Fields()["sessionId"]);
+    }
+
+    [Fact]
     public void A_timer_an_administrator_starts_on_a_users_session_belongs_to_that_user()
     {
         // Otherwise the viewer on that session cannot see or cancel the timer that is

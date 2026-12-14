@@ -399,10 +399,31 @@ public class SleepTimerManagerTests : IDisposable
     {
         var manager = CreateManager();
 
-        var started = manager.StartTimer("s1", Guid.NewGuid(), "phone", 30);
+        var started = manager.StartTimer("s1", Guid.NewGuid(), 30, "phone");
 
         Assert.Equal("phone", started!.DeviceId);
         Assert.Equal("phone", manager.GetTimer("s1")!.DeviceId);
+    }
+
+    [Fact]
+    public void Extending_a_fired_timer_counts_from_now_not_from_its_past_end_time()
+    {
+        // The popup is up, so EndTime is already behind the clock. "+5m" must mean five
+        // minutes from now, not an instant that is still past — which the next pass would
+        // read as "expired again" and re-open the popup.
+        var manager = CreateManager(graceSeconds: 300);
+        manager.StartTimer("s1", Guid.NewGuid(), 1);
+        _clock.Advance(TimeSpan.FromMinutes(1) + TimeSpan.FromSeconds(200));
+        Assert.Equal(SleepTimerState.PopupPending, manager.GetTimer("s1")!.State);
+
+        Assert.True(manager.ExtendTimer("s1", 5));
+
+        var timer = manager.GetTimer("s1")!;
+        Assert.Equal(SleepTimerState.Running, timer.State);
+        Assert.Equal(Now.AddMinutes(5), timer.EndTime);
+
+        manager.Tick();
+        Assert.Equal(SleepTimerState.Running, manager.GetTimer("s1")!.State);
     }
 
     [Fact]
