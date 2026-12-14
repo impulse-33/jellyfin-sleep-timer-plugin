@@ -1,0 +1,11 @@
+<Project>
+
+  <!-- One place that decides which Jellyfin the plugin compiles against. A floating
+       "12.*-*" ref restores whatever build shipped most recently, so a clean restore
+       can pick up API changes the code has never been compiled against. Bump this
+       deliberately, with the server you test against in the VM. -->
+  <PropertyGroup>
+    <JellyfinVersion>12.4.0</JellyfinVersion>
+  </PropertyGroup>
+
+</Project>

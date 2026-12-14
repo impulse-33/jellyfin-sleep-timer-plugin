@@ -26,6 +26,11 @@ public class SleepTimerService : ControllerBase
     private const string UserIdClaim = "Jellyfin-UserId";
 
     /// <summary>
+    /// Claim carrying the device id of the requesting player.
+    /// </summary>
+    private const string DeviceIdClaim = "Jellyfin-DeviceId";
+
+    /// <summary>
     /// Role Jellyfin assigns to administrators.
     /// </summary>
     private const string AdministratorRole = "Administrator";
@@ -55,6 +60,36 @@ public class SleepTimerService : ControllerBase
     }
 
     private bool IsAdministrator => User.IsInRole(AdministratorRole);
+
+    /// <summary>
+    /// Reads the caller's device id from the authenticated principal. Jellyfin sets it
+    /// for every token-authenticated request, so a user watching on two players can be
+    /// told apart from the request itself.
+    /// </summary>
+    /// <returns>The device id, or null when the request carries none.</returns>
+    private string? CallerDeviceId()
+    {
+        var raw = User.FindFirst(DeviceIdClaim)?.Value;
+
+        return string.IsNullOrEmpty(raw) ? null : raw;
+    }
+
+    /// <summary>
+    /// Finds the caller's playing session, preferring the one on the device that made
+    /// the request and falling back to the most recently active playing session.
+    /// </summary>
+    /// <param name="callerId">Authenticated caller.</param>
+    /// <returns>The session to act on, or null when the caller is not playing anywhere.</returns>
+    private SessionInfo? FindCallerSession(Guid callerId)
+    {
+        var deviceId = CallerDeviceId();
+
+        return _sessionManager.Sessions
+            .Where(s => s.UserId == callerId && s.NowPlayingItem != null)
+            .OrderByDescending(s => !string.IsNullOrEmpty(deviceId) && s.DeviceId == deviceId)
+            .ThenByDescending(s => s.LastActivityDate)
+            .FirstOrDefault();
+    }
 
     /// <summary>
     /// Reads the caller's user id from the authenticated principal.
@@ -92,6 +127,7 @@ public class SleepTimerService : ControllerBase
         return new
         {
             timer.SessionId,
+            timer.DeviceId,
             timer.UserId,
             StartTime = timer.StartTime.ToString("o"),
             EndTime = timer.EndTime.ToString("o"),
@@ -172,7 +208,13 @@ public class SleepTimerService : ControllerBase
         }
 
         var now = _timerManager.UtcNow;
-        var timer = _timerManager.GetAllTimers(now).FirstOrDefault(t => t.UserId == uid);
+        var candidates = _timerManager.GetAllTimers(now).Where(t => t.UserId == uid).ToList();
+        var deviceId = CallerDeviceId();
+
+        // The caller's own device wins. The fallback — the most recently started timer —
+        // is only reached when the request carries no device id or the timer predates it.
+        var timer = candidates.FirstOrDefault(t => !string.IsNullOrEmpty(deviceId) && t.DeviceId == deviceId)
+                    ?? candidates.OrderByDescending(t => t.StartTime).FirstOrDefault();
         if (timer == null)
         {
             return NotFound();
@@ -215,10 +257,7 @@ public class SleepTimerService : ControllerBase
         }
         else
         {
-            session = _sessionManager.Sessions
-                .Where(s => s.UserId == callerId.Value && s.NowPlayingItem != null)
-                .OrderByDescending(s => s.LastActivityDate)
-                .FirstOrDefault();
+            session = FindCallerSession(callerId.Value);
 
             if (session == null)
             {
@@ -226,7 +265,10 @@ public class SleepTimerService : ControllerBase
             }
         }
 
-        var started = _timerManager.StartTimer(session.Id, callerId.Value, request.DurationMinutes);
+        // The owner is the user the session belongs to, not the caller: a timer an
+        // administrator starts on someone else's session is that user's timer, so the
+        // viewer can see and cancel it from their own player.
+        var started = _timerManager.StartTimer(session.Id, session.UserId, CallerDeviceId() ?? string.Empty, request.DurationMinutes);
         if (started == null)
         {
             // Unreachable after the range check above; the manager's cap and the
@@ -303,10 +345,7 @@ public class SleepTimerService : ControllerBase
 
         if (string.IsNullOrWhiteSpace(sessionId))
         {
-            sessionId = _sessionManager.Sessions
-                .Where(s => s.UserId == callerId.Value && s.NowPlayingItem != null)
-                .OrderByDescending(s => s.LastActivityDate)
-                .FirstOrDefault()?.Id;
+            sessionId = FindCallerSession(callerId.Value)?.Id;
         }
 
         if (string.IsNullOrWhiteSpace(sessionId))
@@ -328,7 +367,14 @@ public class SleepTimerService : ControllerBase
             return NotFound("Sleep timer could not be extended.");
         }
 
-        return Ok(new { message = $"Sleep timer extended by {request.AdditionalMinutes} minutes" });
+        // The manager caps the result, so the client follows this end time instead of
+        // adding the minutes to its own countdown.
+        var extended = _timerManager.GetTimer(sessionId);
+        return Ok(new
+        {
+            message = $"Sleep timer extended by {request.AdditionalMinutes} minutes",
+            endTime = extended?.EndTime.ToString("o")
+        });
     }
 
     /// <summary>
@@ -355,10 +401,7 @@ public class SleepTimerService : ControllerBase
 
         if (string.IsNullOrWhiteSpace(sessionId))
         {
-            sessionId = _sessionManager.Sessions
-                .Where(s => s.UserId == callerId.Value && s.NowPlayingItem != null)
-                .OrderByDescending(s => s.LastActivityDate)
-                .FirstOrDefault()?.Id;
+            sessionId = FindCallerSession(callerId.Value)?.Id;
         }
 
         if (string.IsNullOrWhiteSpace(sessionId))

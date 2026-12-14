@@ -187,4 +187,84 @@ public class SleepTimerServiceTests
         var end = DateTimeOffset.Parse((string)result.Fields()["endTime"]!);
         Assert.Equal(_manager.GetTimer(session.Id)!.EndTime, end.UtcDateTime, TimeSpan.FromSeconds(1));
     }
+
+    [Fact]
+    public void Start_prefers_the_session_on_the_callers_own_device()
+    {
+        // A phone and a TV, both playing for the same user, the TV touched last.
+        var phone = _fake.AddSession(userId: _alice, deviceId: "phone", playing: true, lastActivity: DateTime.UtcNow.AddMinutes(-10));
+        _fake.AddSession(userId: _alice, deviceId: "tv", playing: true);
+
+        var result = Create(_alice, deviceId: "phone").StartTimer(Start(30));
+
+        Assert.Equal(200, result.Status());
+        Assert.Equal(phone.Id, result.Fields()["sessionId"]);
+    }
+
+    [Fact]
+    public void Start_falls_back_to_the_most_recent_session_when_the_device_is_not_playing()
+    {
+        _fake.AddSession(userId: _alice, deviceId: "tv", playing: true, lastActivity: DateTime.UtcNow.AddMinutes(-5));
+        var recent = _fake.AddSession(userId: _alice, deviceId: "tablet", playing: true);
+
+        var result = Create(_alice, deviceId: "phone").StartTimer(Start(30));
+
+        Assert.Equal(recent.Id, result.Fields()["sessionId"]);
+    }
+
+    [Fact]
+    public void TimerByUser_prefers_the_timer_for_the_callers_device()
+    {
+        var phone = _fake.AddSession(userId: _alice, deviceId: "phone", playing: true);
+        var tv = _fake.AddSession(userId: _alice, deviceId: "tv", playing: true);
+        Create(_alice, deviceId: "tv").StartTimer(Start(45, tv.Id));
+        Create(_alice, deviceId: "phone").StartTimer(Start(15, phone.Id));
+
+        Assert.Equal(phone.Id, Create(_alice, deviceId: "phone").GetTimerByUser(_alice.ToString()).Fields()["SessionId"]);
+        Assert.Equal(tv.Id, Create(_alice, deviceId: "tv").GetTimerByUser(_alice.ToString()).Fields()["SessionId"]);
+
+        // A device with no timer of its own still gets one back: the newest.
+        Assert.Equal(phone.Id, Create(_alice, deviceId: "tablet").GetTimerByUser(_alice.ToString()).Fields()["SessionId"]);
+    }
+
+    [Fact]
+    public void The_timer_dto_reports_the_device_it_was_started_from()
+    {
+        var session = _fake.AddSession(userId: _alice, deviceId: "phone", playing: true);
+        Create(_alice, deviceId: "phone").StartTimer(Start(15, session.Id));
+
+        Assert.Equal("phone", Create(_alice, deviceId: "phone").GetTimer(session.Id).Fields()["DeviceId"]);
+        Assert.Equal("phone", Create(_alice, deviceId: "phone").GetTimerByUser(_alice.ToString()).Fields()["DeviceId"]);
+    }
+
+    [Fact]
+    public void Extend_response_carries_the_capped_end_time()
+    {
+        // The client follows this value instead of adding the minutes itself; without
+        // it a capped extend leaves the countdown showing more time than the server has.
+        var session = _fake.AddSession(userId: _alice, playing: true);
+        var service = Create(_alice);
+        service.StartTimer(Start(30, session.Id));
+
+        var result = service.ExtendTimer(new Services.ExtendTimerRequest { AdditionalMinutes = SleepTimerManager.MaxDurationMinutes });
+
+        Assert.Equal(200, result.Status());
+        var end = DateTimeOffset.Parse((string)result.Fields()["endTime"]!);
+        Assert.Equal(_manager.GetTimer(session.Id)!.EndTime, end.UtcDateTime, TimeSpan.FromSeconds(1));
+        Assert.True(end.UtcDateTime <= DateTime.UtcNow.AddMinutes(SleepTimerManager.MaxDurationMinutes).AddSeconds(1));
+    }
+
+    [Fact]
+    public void A_timer_an_administrator_starts_on_a_users_session_belongs_to_that_user()
+    {
+        // Otherwise the viewer on that session cannot see or cancel the timer that is
+        // about to stop their playback, and only the administrator who set it can.
+        var session = _fake.AddSession(userId: _alice, deviceId: "tv", playing: true);
+
+        Assert.Equal(200, Create(_bob, admin: true, deviceId: "admin-pc").StartTimer(Start(30, session.Id)).Status());
+
+        Assert.Equal(200, Create(_alice, deviceId: "tv").GetTimer(session.Id).Status());
+        Assert.Equal(200, Create(_alice, deviceId: "tv").GetTimerByUser(_alice.ToString()).Status());
+        Assert.Equal(200, Create(_alice, deviceId: "tv").CancelTimer(session.Id).Status());
+    }
 }

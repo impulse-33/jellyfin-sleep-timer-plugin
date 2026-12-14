@@ -542,10 +542,17 @@
             SessionId: currentSessionId || undefined,
             AdditionalMinutes: minutes
         })
-        .then(function() {
-            if (sleepTimerEnd) {
+        .then(function(data) {
+            if (data && data.endTime) {
+                // The server caps how far an extend can go, so follow the end time it
+                // reports instead of adding the minutes to a countdown that would then
+                // disagree with it.
+                sleepTimerEnd = new Date(data.endTime).getTime();
+            } else if (sleepTimerEnd) {
                 sleepTimerEnd += minutes * 60 * 1000;
+            }
 
+            if (sleepTimerEnd) {
                 // An extend that lands after the countdown reached zero (the expiry
                 // request is in flight) has no interval left to render it.
                 if (!sleepTimerInterval && !popupShown) {

@@ -14,6 +14,13 @@ public class SleepTimer
     public string SessionId { get; set; } = string.Empty;
 
     /// <summary>
+    /// Device the timer was started for, taken from the caller's
+    /// "Jellyfin-DeviceId" claim. A user watching on a phone and a TV can have a
+    /// timer on each; the API prefers the one belonging to the calling device.
+    /// </summary>
+    public string DeviceId { get; set; } = string.Empty;
+
+    /// <summary>
     /// Jellyfin user ID that owns this timer.
     /// </summary>
     public Guid UserId { get; set; }

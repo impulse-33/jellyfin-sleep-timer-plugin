@@ -203,9 +203,22 @@ public class SleepTimerManager : IDisposable
     /// <param name="userId">Jellyfin user ID that owns the timer.</param>
     /// <param name="durationMinutes">Countdown length in minutes (1 to <see cref="MaxDurationMinutes"/>).</param>
     /// <returns>A snapshot of the started timer, or null when the duration was rejected.</returns>
+    public SleepTimer? StartTimer(string sessionId, Guid userId, int durationMinutes)
+        => StartTimer(sessionId, userId, string.Empty, durationMinutes);
+
+    /// <summary>
+    /// Start (or replace) a sleep timer for a session, recording which device it
+    /// belongs to so the API can hand a user with several players their own timer.
+    /// </summary>
+    /// <param name="sessionId">Jellyfin session ID.</param>
+    /// <param name="userId">Jellyfin user ID that owns the timer.</param>
+    /// <param name="deviceId">Calling device, or empty when the caller had none.</param>
+    /// <param name="durationMinutes">Countdown length in minutes (1 to <see cref="MaxDurationMinutes"/>).</param>
+    /// <returns>A snapshot of the started timer, or null when the duration was rejected.</returns>
     public SleepTimer? StartTimer(
         string sessionId,
         Guid userId,
+        string deviceId,
         int durationMinutes)
     {
         if (durationMinutes <= 0 || durationMinutes > MaxDurationMinutes)
@@ -223,6 +236,7 @@ public class SleepTimerManager : IDisposable
             var now = UtcNow;
             timer.SessionId = sessionId;
             timer.UserId = userId;
+            timer.DeviceId = deviceId;
             timer.StartTime = now;
             timer.EndTime = now.AddMinutes(durationMinutes);
             timer.DurationMinutes = durationMinutes;
@@ -361,7 +375,11 @@ public class SleepTimerManager : IDisposable
                 return false;
             }
 
-            timer.EndTime = timer.EndTime.AddMinutes(additionalMinutes);
+            // Repeated "+30m" taps must not walk a timer arbitrarily far into the
+            // future: the limit that bounds a start bounds the result too.
+            var ceiling = UtcNow.AddMinutes(MaxDurationMinutes);
+            var requestedEnd = timer.EndTime.AddMinutes(additionalMinutes);
+            timer.EndTime = requestedEnd > ceiling ? ceiling : requestedEnd;
             newEnd = timer.EndTime;
 
             // If the timer was in popup-pending state, go back to running

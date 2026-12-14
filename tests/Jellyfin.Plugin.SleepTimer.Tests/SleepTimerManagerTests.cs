@@ -395,6 +395,30 @@ public class SleepTimerManagerTests : IDisposable
     }
 
     [Fact]
+    public void StartTimer_records_the_calling_device()
+    {
+        var manager = CreateManager();
+
+        var started = manager.StartTimer("s1", Guid.NewGuid(), "phone", 30);
+
+        Assert.Equal("phone", started!.DeviceId);
+        Assert.Equal("phone", manager.GetTimer("s1")!.DeviceId);
+    }
+
+    [Fact]
+    public void Extend_is_capped_at_the_maximum_duration_from_now()
+    {
+        // Repeated "+30m" taps must not walk a timer days into the future; the same
+        // policy limit that bounds a start bounds the result.
+        var manager = CreateManager();
+        manager.StartTimer("s1", Guid.NewGuid(), 30);
+
+        Assert.True(manager.ExtendTimer("s1", SleepTimerManager.MaxDurationMinutes));
+
+        Assert.Equal(Now.AddMinutes(SleepTimerManager.MaxDurationMinutes), manager.GetTimer("s1")!.EndTime);
+    }
+
+    [Fact]
     public async Task Concurrent_extends_all_land()
     {
         // Two "+5m" taps arrive on separate requests, each with its own controller
