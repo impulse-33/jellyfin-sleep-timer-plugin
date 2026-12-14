@@ -2,7 +2,9 @@ namespace Jellyfin.Plugin.SleepTimer;
 
 /// <summary>
 /// Data model for a single sleep timer associated with a Jellyfin playback session.
-/// The server holds the authoritative copy; the client mirrors it via API calls.
+/// The server holds the authoritative copy; the client mirrors it through the API.
+/// Instances are owned by <see cref="SleepTimerManager"/> and mutated by it; callers
+/// read them as snapshots right after a manager call.
 /// </summary>
 public class SleepTimer
 {
@@ -12,7 +14,7 @@ public class SleepTimer
     public string SessionId { get; set; } = string.Empty;
 
     /// <summary>
-    /// Jellyfin user ID that owns this session.
+    /// Jellyfin user ID that owns this timer.
     /// </summary>
     public Guid UserId { get; set; }
 
@@ -22,8 +24,8 @@ public class SleepTimer
     public DateTime StartTime { get; set; }
 
     /// <summary>
-    /// When the timer should expire (UTC). The monitor loop compares this
-    /// against the current time to detect expiry.
+    /// When the timer should expire (UTC). Expiry is detected by comparing
+    /// this against the manager's clock.
     /// </summary>
     public DateTime EndTime { get; set; }
 
@@ -33,21 +35,25 @@ public class SleepTimer
     public int DurationMinutes { get; set; }
 
     /// <summary>
-    /// True once the timer has fully expired and playback has been stopped.
-    /// </summary>
-    public bool IsExpired { get; set; }
-
-    /// <summary>
     /// Current lifecycle state. See <see cref="SleepTimerState"/>.
     /// </summary>
     public SleepTimerState State { get; set; } = SleepTimerState.Running;
 
     /// <summary>
     /// Deadline for the "Are you still watching?" grace period (UTC).
-    /// Set when the timer transitions from Running to PopupPending.
-    /// If the client doesn't respond before this time, the server hard-stops playback.
+    /// Set when the timer transitions from Running to PopupPending and cleared
+    /// again otherwise. If the client doesn't respond before this time, the
+    /// server hard-stops playback.
     /// </summary>
     public DateTime? PopupDeadline { get; set; }
+
+    /// <summary>
+    /// When playback stopped on the session while the timer was armed (UTC).
+    /// Set while the timer is <see cref="SleepTimerState.Interrupted"/>: it waits
+    /// for playback to resume until this plus the manager's resume grace period,
+    /// then it is dropped.
+    /// </summary>
+    public DateTime? InterruptedAt { get; set; }
 
     /// <summary>
     /// Whether the volume fade is active for this timer's popup cycle.
@@ -64,14 +70,11 @@ public class SleepTimer
     public int FadeDurationSeconds { get; set; }
 
     /// <summary>
-    /// Time left before the countdown reaches zero. Negative if already expired.
+    /// Copies this timer. The manager hands these copies out of its state lock,
+    /// so a caller serialising one cannot observe a half-applied transition.
     /// </summary>
-    public TimeSpan Remaining => EndTime - DateTime.UtcNow;
-
-    /// <summary>
-    /// Time left in the popup grace period, or null if no popup is pending.
-    /// </summary>
-    public TimeSpan? PopupRemaining => PopupDeadline.HasValue ? PopupDeadline.Value - DateTime.UtcNow : null;
+    /// <returns>A copy of the timer at the moment of the call.</returns>
+    public SleepTimer Clone() => (SleepTimer)MemberwiseClone();
 }
 
 /// <summary>
@@ -92,13 +95,9 @@ public enum SleepTimerState
     PopupPending,
 
     /// <summary>
-    /// User explicitly cancelled the timer (or clicked "Continue Watching").
+    /// Playback stopped on the session before the timer fired. The timer stays
+    /// armed briefly so it survives the stop/start pair of an episode
+    /// auto-advance, and is dropped if playback does not resume.
     /// </summary>
-    Cancelled,
-
-    /// <summary>
-    /// Playback has been stopped — either the user clicked "Stop Now" or
-    /// the popup grace period elapsed without a response.
-    /// </summary>
-    Stopped
+    Interrupted
 }

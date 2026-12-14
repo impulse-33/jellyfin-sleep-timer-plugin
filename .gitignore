@@ -29,3 +29,6 @@ secrets*
 *.nupkg
 *.snupkg
 .nuget/
+
+# Client test harness (tests/client)
+tests/client/node_modules/

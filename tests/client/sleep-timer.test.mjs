@@ -1,0 +1,162 @@
+// Drives the shipped client script through the expiry paths the review kept finding
+// holes in. Run with `npm test` in this directory.
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { createClient, USER_ID } from './harness.mjs';
+
+const MINUTE = 60 * 1000;
+const START = Date.parse('2026-12-14T22:00:00Z'); // the harness clock's zero
+
+const isStart = (call) => call.method === 'POST' && call.path === '/SleepTimer/Start';
+const isTimerByUser = (call) => call.path === `/SleepTimer/TimerByUser/${USER_ID}`;
+
+/** The Start response: a timer of `minutes` running from `now`. */
+function started(now, minutes, sessionId = 's1') {
+  return {
+    status: 200,
+    body: {
+      message: 'started',
+      sessionId,
+      endTime: new Date(now + minutes * MINUTE).toISOString(),
+    },
+  };
+}
+
+test('expiry asks the server and shows the popup when the grace period opens', async () => {
+  let running = false;
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) {
+        running = true;
+        return started(now, call.body.DurationMinutes);
+      }
+      if (isTimerByUser(call)) {
+        if (!running) return { status: 404 };
+        return {
+          status: 200,
+          body: { SessionId: 's1', State: 'PopupPending', RemainingSeconds: 0, PopupRemainingSeconds: 30, FadeDurationSeconds: 0 },
+        };
+      }
+      return { status: 404 };
+    },
+  });
+
+  await client.startTimer(15);
+  assert.equal(client.counts().osdText, '15:00');
+  assert.equal(client.counts().popup, 0, 'no dialog while the timer runs');
+
+  await client.advance(15 * MINUTE + 1000);
+
+  assert.equal(client.counts().popup, 1, 'the dialog should be up');
+});
+
+test('an episode change during the expiry window still reaches the popup', async () => {
+  // The web client reports Stopped for an ended episode and Playing for the next one
+  // a few seconds later; the server holds the timer "Interrupted" for 15 s in between.
+  // The client used to give up after 4 s of polling and never show the dialog.
+  let running = false;
+  let gets = 0;
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) {
+        running = true;
+        return started(now, call.body.DurationMinutes);
+      }
+      if (isTimerByUser(call)) {
+        if (!running) return { status: 404 };
+        gets++;
+        return gets <= 12
+          ? { status: 200, body: { SessionId: 's1', State: 'Interrupted', RemainingSeconds: 0, PopupRemainingSeconds: null } }
+          : { status: 200, body: { SessionId: 's1', State: 'PopupPending', RemainingSeconds: 0, PopupRemainingSeconds: 20 } };
+      }
+      return { status: 404 };
+    },
+  });
+
+  await client.startTimer(15);
+  await client.advance(15 * MINUTE + 25000);
+
+  assert.ok(gets > 8, `should keep polling past the old 4 s budget (saw ${gets})`);
+  assert.equal(client.counts().popup, 1, 'the dialog should appear once the server opens the grace period');
+});
+
+test('a timer the server no longer has is torn down without a dialog', async () => {
+  let running = false;
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) {
+        running = true;
+        return started(now, call.body.DurationMinutes);
+      }
+      if (isTimerByUser(call) && running) return { status: 404 };
+      return { status: 404 };
+    },
+  });
+
+  await client.startTimer(15);
+  await client.advance(15 * MINUTE + 1000);
+
+  assert.equal(client.counts().popup, 0, 'no dialog for a timer the server has forgotten');
+  assert.equal(client.counts().osdText, '', 'the stale countdown is cleared');
+
+  // And it stops asking: the countdown is gone, so nothing should keep polling.
+  const before = client.calls.length;
+  await client.advance(60 * 1000);
+  assert.equal(client.calls.length, before, 'polling stops once the countdown is torn down');
+});
+
+test('a timer started while the expiry request is in flight survives', async () => {
+  // The old countdown's request lands after the viewer started a new timer. Its
+  // verdict belongs to the old countdown and must not tear the new one down.
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  let hanging = false;
+  let newTimerEnd = 0;
+
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) {
+        const sessionId = call.body.DurationMinutes === 30 ? 's2' : 's1';
+        if (sessionId === 's2') {
+          newTimerEnd = now + 30 * MINUTE;
+        } else {
+          hanging = true;
+        }
+        return started(now, call.body.DurationMinutes, sessionId);
+      }
+      if (isTimerByUser(call)) {
+        if (hanging) {
+          hanging = false;
+          return gate; // the old countdown's request, held open
+        }
+        if (!newTimerEnd) return { status: 404 };
+        return {
+          status: 200,
+          body: now >= newTimerEnd
+            ? { SessionId: 's2', State: 'PopupPending', RemainingSeconds: 0, PopupRemainingSeconds: 30 }
+            : { SessionId: 's2', State: 'Running', RemainingSeconds: Math.round((newTimerEnd - now) / 1000), EndTime: new Date(newTimerEnd).toISOString() },
+        };
+      }
+      return { status: 404 };
+    },
+  });
+
+  await client.startTimer(15);
+  await client.advance(15 * MINUTE + 1000); // countdown hits zero, its request hangs
+  assert.equal(client.counts().popup, 0);
+
+  await client.startTimer(30); // viewer starts a new timer mid-request
+  assert.equal(client.counts().osdText, '30:00');
+
+  release({ status: 200, body: { SessionId: 's1', State: 'Running', RemainingSeconds: 0 } });
+  await client.flush();
+
+  // The chain re-syncs instead of clobbering, so the new timer keeps a countdown.
+  await client.advance(25000);
+  assert.notEqual(client.counts().osdText, '', 'the new timer must still be counting down');
+  assert.equal(client.counts().popup, 0);
+
+  // And it still expires on its own, rather than being silently lost.
+  await client.advance(30 * MINUTE);
+  assert.equal(client.counts().popup, 1, 'the new timer still reaches its own popup');
+});

@@ -71,6 +71,7 @@ public class SleepTimerMiddlewareTests
     [InlineData("/web/")]
     [InlineData("/web")]
     [InlineData("/web/index.html")]
+    [InlineData("/Web/Index.html")]
     [InlineData("/")]
     [InlineData("/index.html")]
     public async Task Entry_paths_are_recognised(string path)
@@ -151,6 +152,104 @@ public class SleepTimerMiddlewareTests
 
         Assert.Equal(1, result.NextCalls);
         Assert.Equal("<html><body><p>partial</p>", result.Body);
+    }
+
+    /// <summary>
+    /// Stand-in for Jellyfin's response compression middleware: codes the body
+    /// whenever the request offers a coding the default provider accepts.
+    /// </summary>
+    private static Func<HttpContext, Task> CompressingNext(string html) => async context =>
+    {
+        context.Response.ContentType = "text/html; charset=utf-8";
+        var accept = context.Request.Headers.AcceptEncoding.ToString();
+        if (accept.Contains("gzip") || accept.Contains("br") || accept.Contains("deflate"))
+        {
+            using var coded = new MemoryStream();
+            using (var gzip = new System.IO.Compression.GZipStream(coded, System.IO.Compression.CompressionLevel.Fastest, leaveOpen: true))
+            {
+                var bytes = Encoding.UTF8.GetBytes(html);
+                await gzip.WriteAsync(bytes);
+            }
+
+            context.Response.Headers.ContentEncoding = "gzip";
+            await context.Response.Body.WriteAsync(coded.ToArray());
+            return;
+        }
+
+        await context.Response.WriteAsync(html);
+    };
+
+    [Fact]
+    public async Task Entry_requests_ask_the_pipeline_for_an_uncompressed_body()
+    {
+        // Every browser offers gzip/br, so a pipeline that compresses text/html hands
+        // this middleware coded bytes; a coded body cannot carry the tag.
+        var result = await Run("GET", "/web/", null, CompressingNext("<html><body></body></html>"), acceptEncoding: "gzip, deflate, br, zstd");
+
+        Assert.Equal("identity", result.AcceptEncodingSeenByPipeline);
+        Assert.Equal(string.Empty, result.ContentEncoding);
+        Assert.Equal(1, Count(result.Body, Marker));
+    }
+
+    [Fact]
+    public async Task Other_requests_keep_their_accept_encoding()
+    {
+        var result = await Run("GET", "/api/system/info", null, CompressingNext("{}"), acceptEncoding: "gzip");
+
+        Assert.Equal("gzip", result.AcceptEncodingSeenByPipeline);
+        Assert.Equal("gzip", result.ContentEncoding);
+    }
+
+    [Theory]
+    [InlineData("/web/", "", "/web/ConfigurationPage?name=" + Marker)]
+    [InlineData("/jellyfin/web/", "", "/jellyfin/web/ConfigurationPage?name=" + Marker)]
+    [InlineData("/media/web/index.html", "", "/media/web/ConfigurationPage?name=" + Marker)]
+    [InlineData("/web/", "/jellyfin", "/jellyfin/web/ConfigurationPage?name=" + Marker)]
+    [InlineData("/web/", "/", "/web/ConfigurationPage?name=" + Marker)]
+    public async Task The_tag_carries_the_prefix_the_browser_used(string path, string pathBase, string expectedSrc)
+    {
+        // Jellyfin maps its base URL only inside its own Map branch and restores the
+        // original values on the way out, so the outermost middleware sees an empty
+        // PathBase even though the browser's URL started with the prefix.
+        var result = await Run("GET", path, pathBase, Html("<html><body></body></html>"));
+
+        Assert.Contains($"<script src=\"{expectedSrc}\"></script>", result.Body);
+    }
+
+    [Fact]
+    public async Task A_request_prefix_that_is_not_plain_path_segments_is_never_embedded()
+    {
+        // Request.Path arrives percent-decoded, so this is what the middleware sees for
+        // /x%22%3E%3Cscript%3Ealert(1)%2F%2F/web/. Interpolated as-is it would close the
+        // src attribute and put markup in the page.
+        var result = await Run("GET", "/x\"><script>alert(1)//web/", null, Html("<html><body></body></html>"));
+
+        Assert.Equal(0, Count(result.Body, Marker));
+        Assert.Equal("<html><body></body></html>", result.Body);
+    }
+
+    [Fact]
+    public async Task A_base_url_containing_a_dot_still_resolves()
+    {
+        var result = await Run("GET", "/media.local/web/", null, Html("<html><body></body></html>"));
+
+        Assert.Contains($"<script src=\"/media.local/web/ConfigurationPage?name={Marker}\"></script>", result.Body);
+    }
+
+    [Fact]
+    public async Task A_non_200_response_is_never_rewritten()
+    {
+        // A 304 that still carries a text/html content type must reach the client
+        // without a body; setting ContentLength on it makes Kestrel throw.
+        var result = await Run("GET", "/web/", null, context =>
+        {
+            context.Response.StatusCode = StatusCodes.Status304NotModified;
+            context.Response.ContentType = "text/html; charset=utf-8";
+            return Task.CompletedTask;
+        });
+
+        Assert.Equal(0, Count(result.Body, Marker));
+        Assert.Null(result.ContentLength);
     }
 
     private static int Count(string haystack, string needle)

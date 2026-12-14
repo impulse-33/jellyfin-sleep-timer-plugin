@@ -14,20 +14,51 @@ namespace Jellyfin.Plugin.SleepTimer;
 /// never responds to the popup, the server hard-stops playback after the
 /// grace period expires.
 /// </summary>
+/// <remarks>
+/// <para>
+/// A timer lives as long as its session plays. When playback stops on that
+/// session the timer is <em>interrupted</em>, not dropped: the web client
+/// reports a stop and a start at every episode auto-advance, and a sleep
+/// timer set for a TV binge must carry over those. If playback does not
+/// resume within <see cref="PlaybackResumeGrace"/>, the timer is dropped,
+/// so a timer set before the viewer stopped watching cannot fire against
+/// whatever plays later. A session that ends (browser closed, device gone)
+/// drops its timer immediately.
+/// </para>
+/// <para>
+/// A timer that has already reached its popup state is not interrupted by a
+/// stop report: it has fired, so its deadline keeps running and the hard stop
+/// still happens when playback moves on to the next episode.
+/// </para>
+/// <para>
+/// Every state transition — the monitor pass, the read paths that catch an
+/// overdue timer up, extend, the popup response and the session events —
+/// happens under one lock, because they all mutate the same timers. Stop
+/// commands are sent after the lock is released: they are network I/O and must
+/// not be held against the state machine.
+/// </para>
+/// </remarks>
 public class SleepTimerManager : IDisposable
 {
     private readonly ISessionManager _sessionManager;
     private readonly ILogger _logger;
+    private readonly TimeProvider _clock;
     private readonly ConcurrentDictionary<string, SleepTimer> _timers = new();
-    private readonly Timer _cleanupTimer;
-    private readonly Timer _monitorTimer;
-    private bool _disposed;
+    private readonly ITimer _monitorTimer;
+
+    /// <summary>
+    /// Serialises every read-modify-write of timer state. A timer is a mutable
+    /// object shared by the monitor callback, HTTP requests and session events;
+    /// without this one expiry can transition twice and send two Stops.
+    /// </summary>
+    private readonly object _sync = new();
+
+    private volatile bool _disposed;
 
     /// <summary>
     /// How long the client has to respond to the popup before the server
-    /// hard-stops playback (seconds). Read from PluginConfiguration —
-    /// defaults to 60 if not configured. Set to 0 to skip the popup
-    /// entirely and stop playback immediately.
+    /// hard-stops playback (seconds). Read from PluginConfiguration.
+    /// 0 disables the popup: playback stops the moment the timer ends.
     /// </summary>
     private int _popupGracePeriodSeconds = 60;
 
@@ -44,14 +75,26 @@ public class SleepTimerManager : IDisposable
     private bool _enableVolumeFade;
 
     /// <summary>
-    /// Longest timer the server will accept, in minutes. Guards DateTime.AddMinutes
-    /// from overflow and stops a client from arming a timer for days.
+    /// Longest timer the server will accept, in minutes. A policy limit that
+    /// keeps a caller from arming a timer for days, not an overflow guard:
+    /// even <see cref="int.MaxValue"/> minutes cannot overflow a
+    /// <see cref="DateTime"/> from any date before the year 5900.
     /// </summary>
-    private const int MaxDurationMinutes = 1440;
+    internal const int MaxDurationMinutes = 1440;
 
     /// <summary>
-    /// 1 while a monitor pass is in flight. System.Threading.Timer does not
-    /// serialise callbacks, so a slow pass must not overlap the next one.
+    /// How long an interrupted timer waits for playback to resume on the
+    /// same session. The web client reports the start of the next episode
+    /// within a few seconds of the stop report, so fifteen seconds covers
+    /// an auto-advance with margin while still dropping a timer promptly
+    /// once the viewer has clearly stopped watching.
+    /// </summary>
+    internal static readonly TimeSpan PlaybackResumeGrace = TimeSpan.FromSeconds(15);
+
+    /// <summary>
+    /// 1 while a monitor pass is in flight. Timer callbacks are not
+    /// serialised, so a slow pass must not overlap the next one and queue a
+    /// backlog behind the state lock.
     /// </summary>
     private int _monitorRunning;
 
@@ -69,64 +112,44 @@ public class SleepTimerManager : IDisposable
     private const int FadeLeadSeconds = 2;
 
     /// <summary>
-    /// Creates the manager, starts the cleanup and monitor timers.
+    /// Creates the manager with the system clock and starts the monitor loop.
     /// </summary>
+    /// <param name="sessionManager">Jellyfin session manager.</param>
+    /// <param name="logger">Logger.</param>
     public SleepTimerManager(ISessionManager sessionManager, ILogger logger)
+        : this(sessionManager, logger, TimeProvider.System)
+    {
+    }
+
+    /// <summary>
+    /// Creates the manager on a given clock. Used by tests, which drive time
+    /// and call <see cref="Tick"/> instead of waiting for real seconds.
+    /// </summary>
+    /// <param name="sessionManager">Jellyfin session manager.</param>
+    /// <param name="logger">Logger.</param>
+    /// <param name="clock">Source of the current time.</param>
+    internal SleepTimerManager(ISessionManager sessionManager, ILogger logger, TimeProvider clock)
     {
         _sessionManager = sessionManager;
         _logger = logger;
-        _cleanupTimer = new Timer(CleanupExpiredTimers, null, TimeSpan.FromMinutes(5), TimeSpan.FromMinutes(5));
-        // Single monitor timer checks all active timers — no per-timer polling loops
-        _monitorTimer = new Timer(MonitorAllTimers, null, TimeSpan.FromMilliseconds(MonitorIntervalMs), TimeSpan.FromMilliseconds(MonitorIntervalMs));
+        _clock = clock;
 
-        // A timer only means something while something is playing. Without these, a
-        // 30-minute timer set at 22:00 survived the viewer stopping at 22:05 and then
-        // fired at 22:30 against whatever was playing by then.
+        // Single monitor timer checks all active timers — no per-timer polling loops.
+        _monitorTimer = clock.CreateTimer(
+            MonitorAllTimers,
+            null,
+            TimeSpan.FromMilliseconds(MonitorIntervalMs),
+            TimeSpan.FromMilliseconds(MonitorIntervalMs));
+
         _sessionManager.PlaybackStopped += OnPlaybackStopped;
+        _sessionManager.PlaybackStart += OnPlaybackStart;
         _sessionManager.SessionEnded += OnSessionEnded;
     }
 
     /// <summary>
-    /// Drops a timer when playback stops on its own. A stop issued by this manager has
-    /// already removed the timer, so TryRemove fails and nothing is logged.
+    /// Current time according to the manager's clock.
     /// </summary>
-    /// <param name="sender">Event source.</param>
-    /// <param name="e">Playback stop information.</param>
-    private void OnPlaybackStopped(object? sender, PlaybackStopEventArgs e)
-    {
-        DropTimerForEndedPlayback(e?.Session?.Id);
-    }
-
-    /// <summary>
-    /// Drops a timer when the session disappears (browser closed, device gone).
-    /// </summary>
-    /// <param name="sender">Event source.</param>
-    /// <param name="e">Session information.</param>
-    private void OnSessionEnded(object? sender, SessionEventArgs e)
-    {
-        DropTimerForEndedPlayback(e?.SessionInfo?.Id);
-    }
-
-    /// <summary>
-    /// Removes the timer for a session whose playback ended without the timer firing.
-    /// </summary>
-    /// <param name="sessionId">Session that stopped playing.</param>
-    private void DropTimerForEndedPlayback(string? sessionId)
-    {
-        if (string.IsNullOrEmpty(sessionId))
-        {
-            return;
-        }
-
-        if (_timers.TryRemove(sessionId, out var timer) &&
-            timer.State is SleepTimerState.Running or SleepTimerState.PopupPending)
-        {
-            timer.State = SleepTimerState.Cancelled;
-            _logger.LogInformation(
-                "Sleep timer dropped for session {SessionId}: playback ended before the timer fired",
-                sessionId);
-        }
-    }
+    internal DateTime UtcNow => _clock.GetUtcNow().UtcDateTime;
 
     /// <summary>
     /// Updates the runtime configuration values from PluginConfiguration.
@@ -137,9 +160,13 @@ public class SleepTimerManager : IDisposable
     /// <param name="enableVolumeFade">Whether volume should fade before stopping.</param>
     public void UpdateConfiguration(int gracePeriodSeconds, bool enablePopup, bool enableVolumeFade)
     {
-        _popupGracePeriodSeconds = gracePeriodSeconds;
-        _enablePopup = enablePopup;
-        _enableVolumeFade = enableVolumeFade;
+        lock (_sync)
+        {
+            _popupGracePeriodSeconds = gracePeriodSeconds;
+            _enablePopup = enablePopup;
+            _enableVolumeFade = enableVolumeFade;
+        }
+
         _logger.LogInformation(
             "Sleep Timer configuration updated: grace period = {Seconds}s, popup enabled = {Popup}, volume fade = {Fade}",
             gracePeriodSeconds,
@@ -169,54 +196,46 @@ public class SleepTimerManager : IDisposable
     }
 
     /// <summary>
-    /// Raised when a timer is started, extended, or cancelled.
-    /// </summary>
-    public event EventHandler<SleepTimerEventArgs>? TimerUpdated;
-
-    /// <summary>
-    /// Raised when a timer fully expires and playback is stopped by the server.
-    /// </summary>
-    public event EventHandler<SleepTimerEventArgs>? TimerExpired;
-
-    /// <summary>
     /// Start (or replace) a sleep timer for a session.
     /// If a timer already exists for this session, it is overwritten.
     /// </summary>
     /// <param name="sessionId">Jellyfin session ID.</param>
-    /// <param name="userId">Jellyfin user ID.</param>
-    /// <param name="durationMinutes">Countdown length in minutes.</param>
-    public void StartTimer(
+    /// <param name="userId">Jellyfin user ID that owns the timer.</param>
+    /// <param name="durationMinutes">Countdown length in minutes (1 to <see cref="MaxDurationMinutes"/>).</param>
+    /// <returns>A snapshot of the started timer, or null when the duration was rejected.</returns>
+    public SleepTimer? StartTimer(
         string sessionId,
         Guid userId,
         int durationMinutes)
     {
-        // Validate duration: reject zero/negative, and cap so EndTime cannot overflow.
         if (durationMinutes <= 0 || durationMinutes > MaxDurationMinutes)
         {
             _logger.LogWarning(
                 "Rejecting sleep timer with invalid duration: {Minutes} minutes (allowed 1-{Max})",
                 durationMinutes,
                 MaxDurationMinutes);
-            return;
+            return null;
         }
 
-        var endTime = DateTime.UtcNow.AddMinutes(durationMinutes);
-        var timer = new SleepTimer
+        var timer = new SleepTimer();
+        lock (_sync)
         {
-            SessionId = sessionId,
-            UserId = userId,
-            StartTime = DateTime.UtcNow,
-            EndTime = endTime,
-            DurationMinutes = durationMinutes,
-            State = SleepTimerState.Running
-        };
+            var now = UtcNow;
+            timer.SessionId = sessionId;
+            timer.UserId = userId;
+            timer.StartTime = now;
+            timer.EndTime = now.AddMinutes(durationMinutes);
+            timer.DurationMinutes = durationMinutes;
+            timer.State = SleepTimerState.Running;
+            timer.InterruptedAt = null;
 
-        _timers[sessionId] = timer;
+            _timers[sessionId] = timer;
+        }
 
         _logger.LogInformation("Sleep timer started for session {SessionId}: {Minutes} minutes (ends at {EndTime:HH:mm:ss} UTC)",
-            sessionId, durationMinutes, endTime);
+            sessionId, durationMinutes, timer.EndTime);
 
-        TimerUpdated?.Invoke(this, new SleepTimerEventArgs(timer));
+        return timer.Clone();
     }
 
     /// <summary>
@@ -225,29 +244,95 @@ public class SleepTimerManager : IDisposable
     /// <param name="sessionId">Jellyfin session ID.</param>
     public void CancelTimer(string sessionId)
     {
-        if (_timers.TryRemove(sessionId, out var timer))
+        bool removed;
+        lock (_sync)
         {
-            timer.State = SleepTimerState.Cancelled;
+            removed = _timers.TryRemove(sessionId, out _);
+        }
+
+        if (removed)
+        {
             _logger.LogInformation("Sleep timer cancelled for session {SessionId}", sessionId);
-            TimerUpdated?.Invoke(this, new SleepTimerEventArgs(timer));
         }
     }
 
     /// <summary>
-    /// Get the timer for a session, or null if none exists.
+    /// Get the timer for a session, or null if none exists. A timer whose
+    /// end time has passed is brought to its current state first, so a read
+    /// at expiry never sees a stale "running" state.
     /// </summary>
     /// <param name="sessionId">Jellyfin session ID.</param>
-    public SleepTimer? GetTimer(string sessionId)
+    /// <param name="asOf">
+    /// Time to evaluate the timer against; defaults to the manager's clock. A caller
+    /// that also formats times (the API) passes the instant it uses for its own
+    /// numbers, so the reported state and the reported remaining seconds cannot
+    /// disagree.
+    /// </param>
+    /// <returns>A snapshot of the timer, or null when there is none.</returns>
+    public SleepTimer? GetTimer(string sessionId, DateTime? asOf = null)
     {
-        return _timers.TryGetValue(sessionId, out var timer) ? timer : null;
+        var now = asOf ?? UtcNow;
+        SleepTimer? snapshot = null;
+        SleepTimer? toStop = null;
+
+        lock (_sync)
+        {
+            if (_timers.TryGetValue(sessionId, out var timer))
+            {
+                toStop = Advance(timer, now);
+                if (_timers.ContainsKey(sessionId))
+                {
+                    snapshot = timer.Clone();
+                }
+            }
+        }
+
+        if (toStop != null)
+        {
+            _ = StopPlaybackAsync(toStop);
+        }
+
+        return snapshot;
     }
 
     /// <summary>
-    /// Returns a snapshot of all active timers.
+    /// Returns a snapshot of all active timers, each brought to its current state.
     /// </summary>
-    public IEnumerable<SleepTimer> GetAllTimers()
+    /// <param name="asOf">Time to evaluate the timers against. See <see cref="GetTimer"/>.</param>
+    /// <returns>The timers still armed after the refresh.</returns>
+    public IReadOnlyList<SleepTimer> GetAllTimers(DateTime? asOf = null)
     {
-        return _timers.Values.ToList();
+        var now = asOf ?? UtcNow;
+        var active = new List<SleepTimer>();
+        List<SleepTimer>? toStop = null;
+
+        lock (_sync)
+        {
+            foreach (var timer in _timers.Values)
+            {
+                var stopped = Advance(timer, now);
+                if (stopped != null)
+                {
+                    (toStop ??= new List<SleepTimer>()).Add(stopped);
+                    continue;
+                }
+
+                if (_timers.ContainsKey(timer.SessionId))
+                {
+                    active.Add(timer.Clone());
+                }
+            }
+        }
+
+        if (toStop != null)
+        {
+            foreach (var timer in toStop)
+            {
+                _ = StopPlaybackAsync(timer);
+            }
+        }
+
+        return active;
     }
 
     /// <summary>
@@ -256,7 +341,7 @@ public class SleepTimerManager : IDisposable
     /// </summary>
     /// <param name="sessionId">Jellyfin session ID.</param>
     /// <param name="additionalMinutes">Minutes to add to EndTime.</param>
-    /// <returns>True when a timer was extended; false when none matched.</returns>
+    /// <returns>True when a timer was extended; false when none matched or the amount was invalid.</returns>
     public bool ExtendTimer(string sessionId, int additionalMinutes)
     {
         if (additionalMinutes <= 0 || additionalMinutes > MaxDurationMinutes)
@@ -265,10 +350,20 @@ public class SleepTimerManager : IDisposable
             return false;
         }
 
-        if (_timers.TryGetValue(sessionId, out var timer))
+        DateTime newEnd;
+        lock (_sync)
         {
-            // Bound the extension so repeated calls cannot overflow DateTime.
+            if (!_timers.TryGetValue(sessionId, out var timer))
+            {
+                // Reporting success here made the client advance its own countdown while the
+                // server had nothing to extend, so the two drifted until the OSD was rebuilt.
+                _logger.LogWarning("Extend requested for session {SessionId} with no active timer", sessionId);
+                return false;
+            }
+
             timer.EndTime = timer.EndTime.AddMinutes(additionalMinutes);
+            newEnd = timer.EndTime;
+
             // If the timer was in popup-pending state, go back to running
             if (timer.State == SleepTimerState.PopupPending)
             {
@@ -277,17 +372,11 @@ public class SleepTimerManager : IDisposable
                 timer.FadeEnabled = false;
                 timer.FadeDurationSeconds = 0;
             }
-
-            _logger.LogInformation("Sleep timer extended for session {SessionId}: +{Minutes} minutes (new end: {EndTime:HH:mm:ss} UTC)",
-                sessionId, additionalMinutes, timer.EndTime);
-            TimerUpdated?.Invoke(this, new SleepTimerEventArgs(timer));
-            return true;
         }
 
-        // Reporting success here made the client advance its own countdown while the
-        // server had nothing to extend, so the two drifted until the OSD was rebuilt.
-        _logger.LogWarning("Extend requested for session {SessionId} with no active timer", sessionId);
-        return false;
+        _logger.LogInformation("Sleep timer extended for session {SessionId}: +{Minutes} minutes (new end: {EndTime:HH:mm:ss} UTC)",
+            sessionId, additionalMinutes, newEnd);
+        return true;
     }
 
     /// <summary>
@@ -299,51 +388,253 @@ public class SleepTimerManager : IDisposable
     /// <param name="action">"continue" or "stop".</param>
     public void HandlePopupResponse(string sessionId, string action)
     {
-        if (!_timers.TryGetValue(sessionId, out var timer))
+        SleepTimer? toStop = null;
+
+        lock (_sync)
         {
-            _logger.LogWarning("Popup response for unknown session {SessionId}", sessionId);
-            return;
+            if (!_timers.TryGetValue(sessionId, out var timer))
+            {
+                _logger.LogWarning("Popup response for unknown session {SessionId}", sessionId);
+                return;
+            }
+
+            if (action == "stop")
+            {
+                // Terminate the timer for real: leaving it in the dictionary kept the
+                // monitor's PopupPending branch armed, so a second Stop went out at the popup
+                // deadline and TimerByUser kept advertising a timer that no longer existed,
+                // which re-showed the dialog after a reload. Removing by identity means a
+                // response that lost a race against a new timer leaves that timer alone.
+                if (RemoveTimer(timer))
+                {
+                    _logger.LogInformation("User chose to stop playback for session {SessionId}", sessionId);
+                    toStop = timer;
+                }
+            }
+            else if (action == "continue")
+            {
+                _logger.LogInformation("User chose to continue watching for session {SessionId}", sessionId);
+                RemoveTimer(timer);
+            }
+            else
+            {
+                _logger.LogWarning("Unknown popup action '{Action}' for session {SessionId}", action, sessionId);
+            }
         }
 
-        if (action == "stop")
+        if (toStop != null)
         {
-            // The user chose to stop now. Terminate the timer for real: leaving it in
-            // the dictionary kept the monitor's PopupPending branch armed, so a second
-            // Stop went out at the popup deadline and TimerByUser kept advertising a
-            // timer that no longer existed, which re-showed the dialog after a reload.
-            _logger.LogInformation("User chose to stop playback for session {SessionId}", sessionId);
-
-            timer.State = SleepTimerState.Stopped;
-            timer.IsExpired = true;
-            _timers.TryRemove(sessionId, out _);
-            _ = StopPlaybackAsync(timer);
-            TimerExpired?.Invoke(this, new SleepTimerEventArgs(timer));
-        }
-        else if (action == "continue")
-        {
-            _logger.LogInformation("User chose to continue watching for session {SessionId}", sessionId);
-            // Cancel the timer — user is still awake
-            CancelTimer(sessionId);
-        }
-        else
-        {
-            _logger.LogWarning("Unknown popup action '{Action}' for session {SessionId}", action, sessionId);
+            _ = StopPlaybackAsync(toStop);
         }
     }
 
     /// <summary>
-    /// Monitor callback — runs every MonitorIntervalMs. Checks each timer:
-    /// if Running and past EndTime, transitions to PopupPending (or stops
-    /// immediately if popup is disabled); if PopupPending and past
-    /// PopupDeadline, hard-stops playback.
+    /// One monitor pass. Starts the popup for every timer that reached its end
+    /// time, hard-stops at the popup deadline, and drops timers whose playback
+    /// did not resume after an interruption.
+    /// </summary>
+    internal void Tick()
+    {
+        var now = UtcNow;
+        List<SleepTimer>? toStop = null;
+
+        lock (_sync)
+        {
+            foreach (var timer in _timers.Values)
+            {
+                var stopped = Advance(timer, now);
+                if (stopped != null)
+                {
+                    (toStop ??= new List<SleepTimer>()).Add(stopped);
+                }
+            }
+        }
+
+        if (toStop != null)
+        {
+            foreach (var timer in toStop)
+            {
+                _ = StopPlaybackAsync(timer);
+            }
+        }
+    }
+
+    /// <summary>
+    /// Brings a timer up to date with the clock and drops it when its life is
+    /// over. Called by the monitor and by the read paths, so a client that asks
+    /// exactly at expiry gets the new state rather than one the monitor has not
+    /// written yet.
+    /// </summary>
+    /// <param name="timer">Timer to bring up to date. The caller holds <see cref="_sync"/>.</param>
+    /// <param name="now">Current time.</param>
+    /// <returns>The timer when playback must be stopped for it, otherwise null.</returns>
+    private SleepTimer? Advance(SleepTimer timer, DateTime now)
+    {
+        if (timer.State == SleepTimerState.Interrupted)
+        {
+            // Anchored to the stop report rather than to when this pass noticed it,
+            // so a stalled process cannot hand the timer a longer life than the
+            // viewer's actual stop earned.
+            if (timer.InterruptedAt is { } interruptedAt && now - interruptedAt >= PlaybackResumeGrace)
+            {
+                RemoveTimer(timer);
+                _logger.LogInformation(
+                    "Sleep timer dropped for session {SessionId}: playback did not resume within {Grace}s",
+                    timer.SessionId,
+                    PlaybackResumeGrace.TotalSeconds);
+            }
+
+            return null;
+        }
+
+        // Timer is running and has reached zero
+        if (timer.State == SleepTimerState.Running && now >= timer.EndTime)
+        {
+            if (_enablePopup && _popupGracePeriodSeconds > 0)
+            {
+                timer.State = SleepTimerState.PopupPending;
+                timer.PopupDeadline = now.AddSeconds(_popupGracePeriodSeconds);
+
+                // Capture fade settings now so a mid-popup config change
+                // cannot desync the client's ramp from the stop deadline.
+                timer.FadeDurationSeconds = _enableVolumeFade
+                    ? ComputeFadeDuration(_popupGracePeriodSeconds)
+                    : 0;
+                timer.FadeEnabled = timer.FadeDurationSeconds > 0;
+
+                _logger.LogInformation(
+                    "Sleep timer expired for session {SessionId} — popup pending (grace period: {Seconds}s, fade: {Fade}s)",
+                    timer.SessionId,
+                    _popupGracePeriodSeconds,
+                    timer.FadeDurationSeconds);
+            }
+            else
+            {
+                _logger.LogInformation("Sleep timer expired for session {SessionId} — stopping playback (popup disabled)", timer.SessionId);
+                return RemoveTimer(timer) ? timer : null;
+            }
+
+            return null;
+        }
+
+        // Popup grace period has expired → hard stop playback
+        if (timer.State == SleepTimerState.PopupPending && now >= timer.PopupDeadline)
+        {
+            return RemoveTimer(timer) ? timer : null;
+        }
+
+        return null;
+    }
+
+    /// <summary>
+    /// Removes this exact timer, not whatever now sits under its key. A stale
+    /// reference — one taken before a new Start replaced the timer — must not
+    /// take the replacement down with it.
+    /// </summary>
+    /// <remarks>
+    /// Relies on <see cref="SleepTimer"/> having reference equality (it overrides
+    /// neither <c>Equals</c> nor <c>GetHashCode</c>). Introducing value equality
+    /// on the model would silently turn this back into a remove-by-key.
+    /// </remarks>
+    /// <param name="timer">Timer to remove. The caller holds <see cref="_sync"/>.</param>
+    /// <returns>True when this call removed it.</returns>
+    private bool RemoveTimer(SleepTimer timer)
+        => _timers.TryRemove(new KeyValuePair<string, SleepTimer>(timer.SessionId, timer));
+
+    /// <summary>
+    /// Playback stopped on a session: keep its timer armed for a short while,
+    /// because the next episode's start report follows within seconds when the
+    /// item simply ended.
+    /// </summary>
+    private void OnPlaybackStopped(object? sender, PlaybackStopEventArgs e)
+    {
+        var sessionId = e?.Session?.Id;
+        if (string.IsNullOrEmpty(sessionId))
+        {
+            return;
+        }
+
+        lock (_sync)
+        {
+            if (!_timers.TryGetValue(sessionId, out var timer) || timer.State != SleepTimerState.Running)
+            {
+                // An interrupted timer is already waiting for the same session to
+                // resume. A popup-pending one has already fired: it keeps its
+                // deadline, so an auto-advance in the middle of the grace period
+                // still ends in the promised hard stop instead of a second,
+                // dialog-less grace period that the client cannot show.
+                return;
+            }
+
+            timer.State = SleepTimerState.Interrupted;
+            timer.InterruptedAt = UtcNow;
+            timer.PopupDeadline = null;
+            timer.FadeEnabled = false;
+            timer.FadeDurationSeconds = 0;
+        }
+
+        _logger.LogInformation("Sleep timer interrupted for session {SessionId}: playback stopped, kept for {Grace}s in case playback resumes", sessionId, PlaybackResumeGrace.TotalSeconds);
+    }
+
+    /// <summary>
+    /// Playback started on a session: re-arm a timer that was waiting for it.
+    /// </summary>
+    private void OnPlaybackStart(object? sender, PlaybackProgressEventArgs e)
+    {
+        var sessionId = e?.Session?.Id;
+        if (string.IsNullOrEmpty(sessionId))
+        {
+            return;
+        }
+
+        lock (_sync)
+        {
+            if (_timers.TryGetValue(sessionId, out var timer) && timer.State == SleepTimerState.Interrupted)
+            {
+                timer.State = SleepTimerState.Running;
+                timer.InterruptedAt = null;
+                _logger.LogInformation("Sleep timer resumed for session {SessionId}: playback started before the grace period ended", sessionId);
+            }
+        }
+    }
+
+    /// <summary>
+    /// The session is gone (browser closed, device offline): nothing will ever
+    /// resume on it, so the timer goes now.
+    /// </summary>
+    private void OnSessionEnded(object? sender, SessionEventArgs e)
+    {
+        var sessionId = e?.SessionInfo?.Id;
+        if (string.IsNullOrEmpty(sessionId))
+        {
+            return;
+        }
+
+        bool removed;
+        lock (_sync)
+        {
+            removed = _timers.TryRemove(sessionId, out _);
+        }
+
+        if (removed)
+        {
+            _logger.LogInformation("Sleep timer dropped for session {SessionId}: session ended", sessionId);
+        }
+    }
+
+    /// <summary>
+    /// Monitor callback — runs every MonitorIntervalMs.
     /// </summary>
     private void MonitorAllTimers(object? state)
     {
-        if (_disposed) return;
+        if (_disposed)
+        {
+            return;
+        }
 
-        // Timer callbacks are not serialised. Skip a tick rather than let two passes
-        // read and write the same timer state concurrently (double popup transition,
-        // double Stop).
+        // Timer callbacks are not serialised. Skip a tick rather than queue a
+        // backlog behind the state lock; the transitions themselves are serialised
+        // by _sync, so an overlapping pass could not double-transition anyway.
         if (Interlocked.CompareExchange(ref _monitorRunning, 1, 0) != 0)
         {
             return;
@@ -351,7 +642,7 @@ public class SleepTimerManager : IDisposable
 
         try
         {
-            MonitorAllTimersCore();
+            Tick();
         }
         finally
         {
@@ -360,78 +651,15 @@ public class SleepTimerManager : IDisposable
     }
 
     /// <summary>
-    /// One pass over every active timer: start the popup at EndTime, hard-stop at the
-    /// popup deadline, and stop immediately when the popup is disabled.
-    /// </summary>
-    internal void MonitorAllTimersCore()
-    {
-        var now = DateTime.UtcNow;
-
-        foreach (var kvp in _timers)
-        {
-            var timer = kvp.Value;
-
-            // Skip already-expired or cancelled timers
-            if (timer.State == SleepTimerState.Stopped ||
-                timer.State == SleepTimerState.Cancelled)
-            {
-                continue;
-            }
-
-            // Timer is running and has reached zero
-            if (timer.State == SleepTimerState.Running && now >= timer.EndTime)
-            {
-                if (_enablePopup && _popupGracePeriodSeconds > 0)
-                {
-                    // Transition to popup-pending state
-                    timer.State = SleepTimerState.PopupPending;
-                    timer.PopupDeadline = now.AddSeconds(_popupGracePeriodSeconds);
-
-                    // Capture fade settings now so a mid-popup config change
-                    // cannot desync the client's ramp from the stop deadline.
-                    timer.FadeDurationSeconds = _enableVolumeFade
-                        ? ComputeFadeDuration(_popupGracePeriodSeconds)
-                        : 0;
-                    timer.FadeEnabled = timer.FadeDurationSeconds > 0;
-
-                    _logger.LogInformation(
-                        "Sleep timer expired for session {SessionId} — popup pending (grace period: {Seconds}s, fade: {Fade}s)",
-                        timer.SessionId,
-                        _popupGracePeriodSeconds,
-                        timer.FadeDurationSeconds);
-
-                    TimerUpdated?.Invoke(this, new SleepTimerEventArgs(timer));
-                }
-                else
-                {
-                    // Popup disabled — stop playback immediately
-                    timer.State = SleepTimerState.Stopped;
-                    timer.IsExpired = true;
-                    _logger.LogInformation("Sleep timer expired for session {SessionId} — stopping playback (popup disabled)", timer.SessionId);
-                    _ = StopPlaybackAsync(timer);
-                    _timers.TryRemove(timer.SessionId, out _);
-                    TimerExpired?.Invoke(this, new SleepTimerEventArgs(timer));
-                }
-            }
-
-            // Popup grace period has expired → hard stop playback
-            if (timer.State == SleepTimerState.PopupPending &&
-                timer.PopupDeadline.HasValue && now >= timer.PopupDeadline.Value)
-            {
-                timer.State = SleepTimerState.Stopped;
-                timer.IsExpired = true;
-                _ = StopPlaybackAsync(timer);
-                _timers.TryRemove(timer.SessionId, out _);
-                TimerExpired?.Invoke(this, new SleepTimerEventArgs(timer));
-            }
-        }
-    }
-
-    /// <summary>
     /// Sends a Stop playstate command to the client via the session manager.
     /// Volume restoration is handled client-side before this fires — the
     /// server has no access to the browser's volume state.
     /// </summary>
+    /// <remarks>
+    /// Takes a timer that has already been removed from the dictionary by identity.
+    /// It reads the timer after the state lock has been released, which is only sound
+    /// while the instance is unreachable from the dictionary.
+    /// </remarks>
     private async Task StopPlaybackAsync(SleepTimer timer)
     {
         try
@@ -455,35 +683,20 @@ public class SleepTimerManager : IDisposable
         }
     }
 
-    /// <summary>
-    /// Periodic cleanup — removes stopped/cancelled timers whose EndTime
-    /// is more than 5 minutes in the past. Frees memory from dead sessions.
-    /// </summary>
-    private void CleanupExpiredTimers(object? state)
-    {
-        var now = DateTime.UtcNow;
-        foreach (var kvp in _timers)
-        {
-            if ((kvp.Value.State == SleepTimerState.Stopped || kvp.Value.State == SleepTimerState.Cancelled) &&
-                now > kvp.Value.EndTime.AddMinutes(5))
-            {
-                _timers.TryRemove(kvp.Key, out _);
-            }
-        }
-    }
-
     /// <inheritdoc />
     public void Dispose()
     {
         if (_disposed)
+        {
             return;
+        }
 
-        _cleanupTimer.Dispose();
+        _disposed = true;
+
         _monitorTimer.Dispose();
 
         _sessionManager.PlaybackStopped -= OnPlaybackStopped;
+        _sessionManager.PlaybackStart -= OnPlaybackStart;
         _sessionManager.SessionEnded -= OnSessionEnded;
-
-        _disposed = true;
     }
 }

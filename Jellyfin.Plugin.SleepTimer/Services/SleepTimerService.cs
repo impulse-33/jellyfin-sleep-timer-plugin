@@ -80,11 +80,14 @@ public class SleepTimerService : ControllerBase
     }
 
     /// <summary>
-    /// Projects a timer into the JSON shape the web client expects.
+    /// Projects a timer into the JSON shape the web client expects. The
+    /// remaining times are computed against the manager's clock so the
+    /// numbers agree with the state the manager just reported.
     /// </summary>
-    /// <param name="timer">Timer to project.</param>
+    /// <param name="timer">Timer snapshot to project.</param>
+    /// <param name="now">The same instant the snapshot was evaluated at.</param>
     /// <returns>An anonymous object matching the client contract.</returns>
-    private static object ToDto(SleepTimer timer)
+    private static object ToDto(SleepTimer timer, DateTime now)
     {
         return new
         {
@@ -94,8 +97,8 @@ public class SleepTimerService : ControllerBase
             EndTime = timer.EndTime.ToString("o"),
             timer.DurationMinutes,
             State = timer.State.ToString(),
-            RemainingSeconds = Math.Max(0, (int)timer.Remaining.TotalSeconds),
-            PopupRemainingSeconds = timer.PopupRemaining.HasValue ? Math.Max(0, (int)timer.PopupRemaining.Value.TotalSeconds) : (int?)null,
+            RemainingSeconds = Math.Max(0, (int)(timer.EndTime - now).TotalSeconds),
+            PopupRemainingSeconds = timer.PopupDeadline.HasValue ? Math.Max(0, (int)(timer.PopupDeadline.Value - now).TotalSeconds) : (int?)null,
             timer.FadeEnabled,
             timer.FadeDurationSeconds
         };
@@ -114,7 +117,8 @@ public class SleepTimerService : ControllerBase
             return Forbid();
         }
 
-        return Ok(_timerManager.GetAllTimers().Select(ToDto).ToList());
+        var now = _timerManager.UtcNow;
+        return Ok(_timerManager.GetAllTimers(now).Select(t => ToDto(t, now)).ToList());
     }
 
     /// <summary>
@@ -132,13 +136,14 @@ public class SleepTimerService : ControllerBase
             return Unauthorized(new { message = "No user identity on the request." });
         }
 
-        var timer = _timerManager.GetTimer(sessionId);
+        var now = _timerManager.UtcNow;
+        var timer = _timerManager.GetTimer(sessionId, now);
         if (timer == null || !MayActOn(timer.UserId, callerId.Value))
         {
             return NotFound();
         }
 
-        return Ok(ToDto(timer));
+        return Ok(ToDto(timer, now));
     }
 
     /// <summary>
@@ -166,13 +171,14 @@ public class SleepTimerService : ControllerBase
             return NotFound();
         }
 
-        var timer = _timerManager.GetAllTimers().FirstOrDefault(t => t.UserId == uid);
+        var now = _timerManager.UtcNow;
+        var timer = _timerManager.GetAllTimers(now).FirstOrDefault(t => t.UserId == uid);
         if (timer == null)
         {
             return NotFound();
         }
 
-        return Ok(ToDto(timer));
+        return Ok(ToDto(timer, now));
     }
 
     /// <summary>
@@ -220,13 +226,20 @@ public class SleepTimerService : ControllerBase
             }
         }
 
-        _timerManager.StartTimer(session.Id, callerId.Value, request.DurationMinutes);
+        var started = _timerManager.StartTimer(session.Id, callerId.Value, request.DurationMinutes);
+        if (started == null)
+        {
+            // Unreachable after the range check above; the manager's cap and the
+            // check must agree, so surface it rather than report a start.
+            return BadRequest($"DurationMinutes must be between 1 and {MaxDurationMinutes}.");
+        }
 
+        // The manager's end time is the one the client will be synced against.
         return Ok(new
         {
             message = $"Sleep timer started for {request.DurationMinutes} minutes",
             sessionId = session.Id,
-            endTime = DateTime.UtcNow.AddMinutes(request.DurationMinutes).ToString("o")
+            endTime = started.EndTime.ToString("o")
         });
     }
 

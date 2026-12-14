@@ -33,8 +33,9 @@ public class SleepTimerMiddleware
 
     /// <summary>
     /// Intercepts HTML responses for the web client entry points and injects the
-    /// auto-loader script tag before the closing body tag. Non-HTML, non-entry and
-    /// compressed responses pass through untouched.
+    /// auto-loader script tag before the closing body tag. Non-HTML and non-entry
+    /// responses pass through untouched, and so does a body that arrives already
+    /// compressed (for example by a proxy), since coded bytes cannot be edited.
     /// </summary>
     /// <param name="context">The HTTP context for the current request.</param>
     public async Task InvokeAsync(HttpContext context)
@@ -54,11 +55,17 @@ public class SleepTimerMiddleware
             return;
         }
 
-        if (!IsWebEntryPath(path, pathBase))
+        if (!IsWebEntryPath(path, pathBase, out var urlPrefix))
         {
             await _next(context);
             return;
         }
+
+        // Jellyfin compresses text/html for every browser that offers a coding, and
+        // coded bytes cannot carry the tag. Ask the rest of the pipeline for a plain
+        // body; the index page is a few kilobytes, so nothing is lost. A body that
+        // still arrives coded (a proxy compressed it upstream) is forwarded untouched.
+        context.Request.Headers.AcceptEncoding = "identity";
 
         var memoryStream = new MemoryStream();
 
@@ -91,14 +98,18 @@ public class SleepTimerMiddleware
             var html = await reader.ReadToEndAsync();
 
             // Only modify HTML responses — this filters out API calls, static
-            // assets, and other non-page responses that matched the path pattern
+            // assets, and other non-page responses that matched the path pattern.
+            // Only a 200 may carry a body we rewrite: a 304/204 with a text/html
+            // content type must reach the client without one, and Kestrel rejects
+            // a body on those statuses.
             var contentType = context.Response.ContentType ?? string.Empty;
-            if (contentType.Contains("text/html", StringComparison.OrdinalIgnoreCase))
+            if (context.Response.StatusCode == StatusCodes.Status200OK
+                && contentType.Contains("text/html", StringComparison.OrdinalIgnoreCase))
             {
                 // Idempotent: a page that already carries the tag is left alone
                 if (!html.Contains(ScriptMarker, StringComparison.Ordinal))
                 {
-                    var tag = BuildScriptTag(context);
+                    var tag = BuildScriptTag(urlPrefix);
 
                     // Inject before </body>, or append if no </body> tag
                     var bodyIndex = html.LastIndexOf("</body>", StringComparison.OrdinalIgnoreCase);
@@ -152,63 +163,131 @@ public class SleepTimerMiddleware
     /// <summary>
     /// Builds the script tag for the current request. Uses &lt;script src&gt; rather
     /// than inline JavaScript so a strict Content-Security-Policy does not block it,
-    /// and prefixes the request's PathBase so installs served under a sub-path
+    /// and prefixes the request's base path so installs served under a sub-path
     /// (/jellyfin, /media, ...) still resolve the file.
     /// </summary>
-    /// <param name="context">Current request context, used for PathBase.</param>
+    /// <param name="urlPrefix">Base path the browser used, without a trailing slash, or empty.</param>
     /// <returns>The HTML fragment to inject.</returns>
-    private static string BuildScriptTag(HttpContext context)
+    private static string BuildScriptTag(string urlPrefix)
     {
-        var pathBase = context.Request.PathBase.HasValue
-            ? context.Request.PathBase.Value!.TrimEnd('/')
-            : string.Empty;
-
-        return $"""
-<script src="{pathBase}/web/ConfigurationPage?name={ScriptMarker}"></script>
-""";
+        return $""""
+<script src="{urlPrefix}/web/ConfigurationPage?name={ScriptMarker}"></script>
+"""";
     }
 
     /// <summary>
-    /// Decides whether a request is a web-client entry point. Handles both pipeline
-    /// shapes — PathBase already stripped (/web/...) and unstripped
-    /// (/jellyfin/web/...) — because this middleware is registered through
-    /// IStartupFilter and runs either side of the PathBase mapping depending on how
-    /// the host is configured.
+    /// Decides whether a request is a web-client entry point and, when it is,
+    /// reports the base path the browser used. Jellyfin wraps its pipeline in
+    /// <c>app.Map(BaseUrl)</c>: the base path becomes the request's PathBase only
+    /// inside that branch and is restored to its original value on the way out.
+    /// This middleware runs outside the branch (IStartupFilter), so it normally
+    /// sees the full path (/jellyfin/web/...) and an empty PathBase. A host that
+    /// did map a PathBase is handled as well.
     /// </summary>
     /// <param name="path">Request path.</param>
     /// <param name="pathBase">Request path base, if the host already mapped one.</param>
+    /// <param name="urlPrefix">Base path the browser used, without a trailing slash; empty when none.</param>
     /// <returns>True when the response is the web client's HTML shell.</returns>
-    private static bool IsWebEntryPath(string path, string pathBase)
+    private bool IsWebEntryPath(string path, string pathBase, out string urlPrefix)
     {
+        urlPrefix = string.Empty;
+
+        if (!string.IsNullOrEmpty(pathBase))
+        {
+            // PathBase mapped by the host: the path is either already relative to it
+            // or still carries it in full. Either way the browser's URL started with it.
+            if (MatchesEntry(path)
+                || (path.StartsWith(pathBase, StringComparison.OrdinalIgnoreCase)
+                    && path.Length > pathBase.Length
+                    && MatchesEntry(path[pathBase.Length..])))
+            {
+                var mapped = pathBase.TrimEnd('/');
+
+                // A host mapped at "/" has no prefix to carry, but still wants the tag.
+                if (mapped.Length == 0)
+                {
+                    return true;
+                }
+
+                if (IsSafePrefix(mapped))
+                {
+                    urlPrefix = mapped;
+                    return true;
+                }
+
+                _logger.LogDebug("Sleep Timer: not injecting into {Path} — PathBase {PathBase} is not a plain path prefix", path, pathBase);
+            }
+
+            return false;
+        }
+
         if (MatchesEntry(path))
         {
             return true;
         }
 
-        // PathBase recorded on the request: strip it and retry.
-        if (!string.IsNullOrEmpty(pathBase) &&
-            path.StartsWith(pathBase, StringComparison.OrdinalIgnoreCase) &&
-            path.Length > pathBase.Length)
-        {
-            if (MatchesEntry(path[pathBase.Length..]))
-            {
-                return true;
-            }
-        }
-
-        // PathBase not mapped yet: the host base URL is a leading segment we cannot
-        // name, so retry from the first /web segment. The prefix must look like a
-        // path segment rather than a file name.
+        // PathBase not mapped (the usual case at this position in the pipeline): the
+        // base URL is the leading path segment(s) before /web/, which cannot be
+        // named in advance. It is taken from a request-derived string that is later
+        // interpolated into an HTML attribute, so it must look like path segments
+        // and nothing else.
         var webIndex = path.IndexOf("/web/", StringComparison.OrdinalIgnoreCase);
-        if (webIndex > 0 && !path[..webIndex].Contains('.', StringComparison.Ordinal))
+        if (webIndex > 0 && MatchesEntry(path[webIndex..]))
         {
-            if (MatchesEntry(path[webIndex..]))
+            var prefix = path[..webIndex];
+            if (IsSafePrefix(prefix))
             {
+                urlPrefix = prefix;
                 return true;
             }
+
+            // Skipped rather than risk embedding it. Debug, not warning: any request
+            // with a /web/ segment can reach this line, so a warning would be noise.
+            _logger.LogDebug("Sleep Timer: not injecting into {Path} — the segment before /web/ is not a plain path prefix", path);
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// True when the prefix is nothing but ordinary path segments. The prefix ends
+    /// up in a quoted HTML attribute, and <c>Request.Path</c> is percent-decoded, so
+    /// a request for <c>/x%22%3E/web/</c> would otherwise yield a quote (and any
+    /// markup after it) inside the tag. A whitelist of segment characters makes the
+    /// tag safe to build by interpolation without a further encoding step.
+    /// </summary>
+    /// <param name="prefix">Candidate prefix, leading slash included.</param>
+    /// <returns>True when the prefix is safe to embed.</returns>
+    private static bool IsSafePrefix(string prefix)
+    {
+        const int MaxPrefixLength = 200;
+
+        if (prefix.Length == 0 || prefix.Length > MaxPrefixLength || prefix[0] != '/')
+        {
+            return false;
+        }
+
+        // Split('/') on a leading slash yields an empty first element, so every
+        // following segment must be non-empty: no "//", no trailing slash.
+        var segments = prefix.Split('/');
+        for (var i = 1; i < segments.Length; i++)
+        {
+            var segment = segments[i];
+            if (segment.Length == 0 || segment is "." or "..")
+            {
+                return false;
+            }
+
+            foreach (var c in segment)
+            {
+                if (!char.IsAsciiLetterOrDigit(c) && c is not ('.' or '_' or '~' or '-'))
+                {
+                    return false;
+                }
+            }
+        }
+
+        return true;
     }
 
     /// <summary>
@@ -224,7 +303,11 @@ public class SleepTimerMiddleware
             local = "/";
         }
 
-        if (local is "/" or "/index.html" or "/web" or "/web/" or "/web/index.html")
+        if (local.Equals("/", StringComparison.OrdinalIgnoreCase)
+            || local.Equals("/index.html", StringComparison.OrdinalIgnoreCase)
+            || local.Equals("/web", StringComparison.OrdinalIgnoreCase)
+            || local.Equals("/web/", StringComparison.OrdinalIgnoreCase)
+            || local.Equals("/web/index.html", StringComparison.OrdinalIgnoreCase))
         {
             return true;
         }

@@ -33,3 +33,10 @@ jobs:
             node --check "$f"
             echo "ok $f"
           done
+
+      - name: Client state machine tests
+        working-directory: tests/client
+        run: |
+          npm ci --no-audit --no-fund
+          npm test
+

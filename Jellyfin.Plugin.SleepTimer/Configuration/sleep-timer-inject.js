@@ -35,6 +35,10 @@
     var Z_POPUP = 10000;         // above the panel
     var Z_TOAST = 10001;         // above everything: a notice must stay readable
     var DEFAULT_GRACE_MS = 60000; // used only when the server's grace period is unknown
+    var EXPIRY_RETRY_MS = 500;      // fast poll while the server's state catches up with expiry
+    var EXPIRY_RETRY_SLOW_MS = 1000;// later hops: an episode change can take several seconds
+    var EXPIRY_WAIT_MS = 20000;     // longer than the server's 15 s resume grace, plus a tick
+    var expiryRetryTimer = null;    // pending retry from promptExpiry; cleared by cancel and cleanup
 
     // Clean up any previous instance (re-injection safety)
     if (window.__sleepTimerCleanup) { window.__sleepTimerCleanup(); }
@@ -157,7 +161,10 @@
 
         apiGet('/SleepTimer/TimerByUser/' + userId)
             .then(function(data) {
-                if (data && data.State === 'Running' && data.RemainingSeconds > 0) {
+                // Interrupted means playback stopped on this session a moment ago and
+                // the timer is still armed, waiting for playback to resume. Mirror it
+                // like a running timer so the countdown stays on screen.
+                if (data && (data.State === 'Running' || data.State === 'Interrupted') && data.RemainingSeconds > 0) {
                     // Server has an active timer — sync to it
                     sleepTimerEnd = new Date(data.EndTime).getTime();
                     currentSessionId = data.SessionId;
@@ -499,6 +506,12 @@
         })
         .then(function(data) {
             if (data && data.sessionId) currentSessionId = data.sessionId;
+            // A retry left over from the previous countdown must not outlive it: it
+            // would give up against this new timer and tear its countdown down.
+            if (expiryRetryTimer) {
+                clearTimeout(expiryRetryTimer);
+                expiryRetryTimer = null;
+            }
             sleepTimerEnd = data && data.endTime
                 ? new Date(data.endTime).getTime()
                 : Date.now() + minutes * 60 * 1000;
@@ -530,7 +543,16 @@
             AdditionalMinutes: minutes
         })
         .then(function() {
-            if (sleepTimerEnd) sleepTimerEnd += minutes * 60 * 1000;
+            if (sleepTimerEnd) {
+                sleepTimerEnd += minutes * 60 * 1000;
+
+                // An extend that lands after the countdown reached zero (the expiry
+                // request is in flight) has no interval left to render it.
+                if (!sleepTimerInterval && !popupShown) {
+                    startCountdown();
+                    updateOsdCountdown(Math.max(0, Math.round((sleepTimerEnd - Date.now()) / 1000)));
+                }
+            }
             notify('Sleep timer extended by ' + minutes + 'm');
         })
         .catch(function(e) {
@@ -554,6 +576,10 @@
             if (sleepTimerInterval) {
                 clearInterval(sleepTimerInterval);
                 sleepTimerInterval = null;
+            }
+            if (expiryRetryTimer) {
+                clearTimeout(expiryRetryTimer);
+                expiryRetryTimer = null;
             }
             updateOsdCountdown(0);
             currentSessionId = null;
@@ -600,8 +626,21 @@
     }
 
     // Asks the server how long the grace period is, then shows the popup.
+    // The server advances the state on its own tick and this device's clock may run
+    // ahead of it, so a fresh expiry can read "Running" for a moment. An episode change
+    // also puts the timer through "Interrupted" for as long as the server's resume
+    // grace, so the wait is sized for that rather than for a single tick.
+    // `token` pins the call to the countdown it started for; `until` bounds the wait.
     // Falls back to popupTimeoutMs when the server cannot be reached.
-    function promptExpiry() {
+    function promptExpiry(token, until, slow) {
+        token = (token === undefined) ? sleepTimerEnd : token;
+        until = until || Date.now() + EXPIRY_WAIT_MS;
+
+        if (expiryRetryTimer) {
+            clearTimeout(expiryRetryTimer);
+            expiryRetryTimer = null;
+        }
+
         var userId = getCurrentUserId();
         if (!userId) {
             showStillWatchingPopup(Math.round(popupTimeoutMs / 1000), null);
@@ -611,25 +650,41 @@
         apiGet('/SleepTimer/TimerByUser/' + userId)
             .then(function(data) {
                 if (data && data.State === 'PopupPending' && data.PopupRemainingSeconds > 0) {
-                    currentSessionId = data.SessionId || currentSessionId;
+                    // Keep the session this countdown belongs to. With two devices armed
+                    // for one user, adopting whatever TimerByUser answers with would aim
+                    // the popup's stop response at the other one.
+                    if (!currentSessionId) currentSessionId = data.SessionId || null;
                     showStillWatchingPopup(data.PopupRemainingSeconds, data.FadeDurationSeconds);
                 } else if (data && data.State === 'PopupPending') {
-                    // Grace already nearly over — nothing to show
-                    return;
+                    // Grace already nearly over: the server's hard stop is imminent, so
+                    // there is nothing left to ask and no countdown worth keeping.
+                    standDownAfterExpiry(token);
+                } else if (Date.now() < until) {
+                    // Not popup-pending with time left, and not gone: the server has not
+                    // moved the timer on yet, or this clock is ahead of it. Interrupted is
+                    // not terminal either — a stop report at an episode end is exactly
+                    // what an expiry can land on, and the next start report returns the
+                    // timer to running and then to the popup.
+                    expiryRetryTimer = setTimeout(function() {
+                        expiryRetryTimer = null;
+                        promptExpiry(token, until, true);
+                    }, slow ? EXPIRY_RETRY_SLOW_MS : EXPIRY_RETRY_MS);
                 } else {
-                    // Server has no timer (cancelled elsewhere) — do nothing
-                    return;
+                    // Waited out the whole window: the server insists there is no expired
+                    // timer for this user. Stop driving the countdown from here — leaving
+                    // sleepTimerEnd set left the OSD stuck with no interval and no dialog
+                    // until the player was rebuilt.
+                    standDownAfterExpiry(token);
                 }
             })
             .catch(function(e) {
                 if (e && e.status === 404) {
                     // 404 means the server has no timer for this user: cancelled from
-                    // another device, expired with the popup disabled, or the server
-                    // restarted. Showing the dialog here would block a dead player for
-                    // the whole grace period, so stand down instead.
-                    popupShown = false;
-                    sleepTimerEnd = null;
-                    updateOsdCountdown(0);
+                    // another device, expired with the popup disabled, dropped after an
+                    // interrupted playback, or the server restarted. Showing the dialog
+                    // here would block a dead player for the whole grace period, so stand
+                    // down instead.
+                    standDownAfterExpiry(token);
                     return;
                 }
 
@@ -638,6 +693,28 @@
                 console.error('[SleepTimer] Could not read grace period, using fallback:', e);
                 showStillWatchingPopup(Math.round(popupTimeoutMs / 1000), null);
             });
+    }
+
+    // Tears a countdown down without showing a dialog: the server has no expired timer
+    // for this device, so there is nothing for the viewer to answer. Only the countdown
+    // the caller was watching is torn down — if a new timer was started, or the timer
+    // was extended, while the request was in flight, the server is asked again instead
+    // and that countdown keeps running.
+    function standDownAfterExpiry(token) {
+        if (sleepTimerEnd !== token) {
+            popupShown = false;
+            syncedFromServer = false;
+            syncFromServer();
+            return;
+        }
+
+        popupShown = false;
+        sleepTimerEnd = null;
+        if (sleepTimerInterval) {
+            clearInterval(sleepTimerInterval);
+            sleepTimerInterval = null;
+        }
+        updateOsdCountdown(0);
     }
 
     // ------------------------------------------------------------------
@@ -989,6 +1066,10 @@
         if (sleepTimerInterval) {
             clearInterval(sleepTimerInterval);
             sleepTimerInterval = null;
+        }
+        if (expiryRetryTimer) {
+            clearTimeout(expiryRetryTimer);
+            expiryRetryTimer = null;
         }
         if (mutationObserver) {
             mutationObserver.disconnect();

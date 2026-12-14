@@ -1,53 +1,72 @@
 using MediaBrowser.Model.Session;
 using Microsoft.Extensions.Logging.Abstractions;
+using Microsoft.Extensions.Time.Testing;
 
 namespace Jellyfin.Plugin.SleepTimer.Tests;
 
-public class SleepTimerManagerTests
+/// <summary>
+/// Lifecycle of the timer state machine, driven on a fake clock: the tests
+/// advance time and call <see cref="SleepTimerManager.Tick"/> instead of
+/// waiting for real seconds.
+/// </summary>
+public class SleepTimerManagerTests : IDisposable
 {
-    private static SleepTimerManager CreateManager(FakeSessionManager fake, int graceSeconds = 60, bool popup = true)
+    private static readonly TimeSpan Grace = SleepTimerManager.PlaybackResumeGrace;
+    private static readonly TimeSpan JustOver = TimeSpan.FromMilliseconds(50);
+
+    private readonly FakeSessionManager _fake = new();
+    private readonly FakeTimeProvider _clock = new(DateTimeOffset.UtcNow);
+    private readonly List<SleepTimerManager> _managers = new();
+
+    private SleepTimerManager CreateManager(int graceSeconds = 60, bool popup = true, bool fade = false)
     {
-        var manager = new SleepTimerManager(fake.Instance, NullLogger.Instance);
-        manager.UpdateConfiguration(graceSeconds, popup, enableVolumeFade: false);
+        var manager = new SleepTimerManager(_fake.Instance, NullLogger.Instance, _clock);
+        manager.UpdateConfiguration(graceSeconds, popup, fade);
+        _managers.Add(manager);
         return manager;
     }
+
+    public void Dispose()
+    {
+        foreach (var manager in _managers)
+        {
+            manager.Dispose();
+        }
+    }
+
+    private DateTime Now => _clock.GetUtcNow().UtcDateTime;
 
     [Fact]
     public void StartTimer_stores_a_running_timer_for_the_session()
     {
-        var fake = new FakeSessionManager();
-        var manager = CreateManager(fake);
+        var manager = CreateManager();
 
-        manager.StartTimer("s1", Guid.NewGuid(), 30);
-        var timer = manager.GetTimer("s1");
+        var timer = manager.StartTimer("s1", Guid.NewGuid(), 30);
 
-        Assert.NotNull(timer);
-        Assert.Equal(SleepTimerState.Running, timer.State);
+        Assert.NotNull(manager.GetTimer("s1"));
+        Assert.Equal(SleepTimerState.Running, timer!.State);
         Assert.Equal(30, timer.DurationMinutes);
-        Assert.InRange(timer.Remaining.TotalMinutes, 29.9, 30.0);
+        Assert.Equal(Now.AddMinutes(30), timer.EndTime);
     }
 
     [Theory]
     [InlineData(0)]
     [InlineData(-5)]
     [InlineData(1441)]
-    public void StartTimer_ignores_invalid_durations(int minutes)
+    public void StartTimer_rejects_invalid_durations(int minutes)
     {
-        var fake = new FakeSessionManager();
-        var manager = CreateManager(fake);
+        var manager = CreateManager();
 
-        manager.StartTimer("s1", Guid.NewGuid(), minutes);
-
+        Assert.Null(manager.StartTimer("s1", Guid.NewGuid(), minutes));
         Assert.Null(manager.GetTimer("s1"));
     }
 
     [Fact]
     public void StartTimer_replaces_an_existing_timer_for_the_same_session()
     {
-        var fake = new FakeSessionManager();
-        var manager = CreateManager(fake);
-
+        var manager = CreateManager();
         manager.StartTimer("s1", Guid.NewGuid(), 30);
+
         manager.StartTimer("s1", Guid.NewGuid(), 45);
 
         Assert.Equal(45, manager.GetTimer("s1")!.DurationMinutes);
@@ -57,21 +76,19 @@ public class SleepTimerManagerTests
     [Fact]
     public void CancelTimer_removes_the_timer()
     {
-        var fake = new FakeSessionManager();
-        var manager = CreateManager(fake);
+        var manager = CreateManager();
         manager.StartTimer("s1", Guid.NewGuid(), 30);
 
         manager.CancelTimer("s1");
 
         Assert.Null(manager.GetTimer("s1"));
-        Assert.Empty(fake.Commands);
+        Assert.Empty(_fake.Commands);
     }
 
     [Fact]
-    public void ExtendTimer_adds_minutes_and_reports_a_missing_timer()
+    public void ExtendTimer_adds_minutes_and_reports_a_missing_or_invalid_timer()
     {
-        var fake = new FakeSessionManager();
-        var manager = CreateManager(fake);
+        var manager = CreateManager();
         manager.StartTimer("s1", Guid.NewGuid(), 30);
         var before = manager.GetTimer("s1")!.EndTime;
 
@@ -82,72 +99,330 @@ public class SleepTimerManagerTests
     }
 
     [Fact]
+    public void ExtendTimer_during_the_popup_returns_the_timer_to_running()
+    {
+        var manager = CreateManager();
+        manager.StartTimer("s1", Guid.NewGuid(), 1);
+        _clock.Advance(TimeSpan.FromMinutes(1) + JustOver);
+        manager.Tick();
+        Assert.Equal(SleepTimerState.PopupPending, manager.GetTimer("s1")!.State);
+
+        Assert.True(manager.ExtendTimer("s1", 5));
+
+        var timer = manager.GetTimer("s1")!;
+        Assert.Equal(SleepTimerState.Running, timer.State);
+        Assert.Null(timer.PopupDeadline);
+        Assert.False(timer.FadeEnabled);
+    }
+
+    [Fact]
     public async Task PopupResponse_stop_sends_a_stop_command_and_removes_the_timer()
     {
-        var fake = new FakeSessionManager();
-        var manager = CreateManager(fake);
+        var manager = CreateManager();
         manager.StartTimer("s1", Guid.NewGuid(), 30);
 
         manager.HandlePopupResponse("s1", "stop");
         await Task.Delay(50);
 
-        var command = Assert.Single(fake.Commands);
+        var command = Assert.Single(_fake.Commands);
         Assert.Equal("s1", command.SessionId);
-        Assert.Equal(MediaBrowser.Model.Session.PlaystateCommand.Stop, command.Request.Command);
+        Assert.Equal(PlaystateCommand.Stop, command.Request.Command);
         Assert.Null(manager.GetTimer("s1"));
     }
 
     [Fact]
     public async Task PopupResponse_continue_cancels_without_a_stop_command()
     {
-        var fake = new FakeSessionManager();
-        var manager = CreateManager(fake);
+        var manager = CreateManager();
         manager.StartTimer("s1", Guid.NewGuid(), 30);
 
         manager.HandlePopupResponse("s1", "continue");
         await Task.Delay(50);
 
         Assert.Null(manager.GetTimer("s1"));
-        Assert.Empty(fake.Commands);
+        Assert.Empty(_fake.Commands);
     }
 
     [Fact]
     public async Task Monitor_stops_immediately_when_the_popup_is_disabled()
     {
-        var fake = new FakeSessionManager();
-        var manager = CreateManager(fake, graceSeconds: 0, popup: false);
+        var manager = CreateManager(graceSeconds: 0, popup: false);
         manager.StartTimer("s1", Guid.NewGuid(), 1);
-        // Force the deadline into the past the way elapsed time would.
-        manager.GetTimer("s1")!.EndTime = DateTime.UtcNow.AddSeconds(-1);
+        _clock.Advance(TimeSpan.FromMinutes(1) + JustOver);
 
-        manager.MonitorAllTimersCore();
+        manager.Tick();
         await Task.Delay(50);
 
-        Assert.Equal(MediaBrowser.Model.Session.PlaystateCommand.Stop, Assert.Single(fake.Commands).Request.Command);
+        Assert.Equal(PlaystateCommand.Stop, Assert.Single(_fake.Commands).Request.Command);
         Assert.Null(manager.GetTimer("s1"));
     }
 
     [Fact]
     public async Task Monitor_shows_the_popup_then_hard_stops_after_the_grace_period()
     {
-        var fake = new FakeSessionManager();
-        var manager = CreateManager(fake, graceSeconds: 1, popup: true);
+        var manager = CreateManager(graceSeconds: 30);
         manager.StartTimer("s1", Guid.NewGuid(), 1);
-        manager.GetTimer("s1")!.EndTime = DateTime.UtcNow.AddSeconds(-1);
+        _clock.Advance(TimeSpan.FromMinutes(1) + JustOver);
 
-        manager.MonitorAllTimersCore();
+        manager.Tick();
 
         var timer = manager.GetTimer("s1");
         Assert.NotNull(timer);
         Assert.Equal(SleepTimerState.PopupPending, timer.State);
-        Assert.NotNull(timer.PopupDeadline);
-        Assert.Empty(fake.Commands);
+        Assert.Equal(Now.AddSeconds(30), timer.PopupDeadline);
+        Assert.Empty(_fake.Commands);
 
-        await Task.Delay(1300);
-        manager.MonitorAllTimersCore();
+        _clock.Advance(TimeSpan.FromSeconds(29));
+        manager.Tick();
+        Assert.Empty(_fake.Commands);
+
+        _clock.Advance(TimeSpan.FromSeconds(2));
+        manager.Tick();
         await Task.Delay(50);
 
-        Assert.Equal(MediaBrowser.Model.Session.PlaystateCommand.Stop, Assert.Single(fake.Commands).Request.Command);
+        Assert.Equal(PlaystateCommand.Stop, Assert.Single(_fake.Commands).Request.Command);
         Assert.Null(manager.GetTimer("s1"));
+    }
+
+    [Theory]
+    [InlineData(60, true, 58)]
+    [InlineData(3, true, 2)]
+    [InlineData(1, true, 1)]
+    [InlineData(60, false, 0)]
+    public void Fade_length_is_captured_when_the_popup_opens(int graceSeconds, bool fade, int expectedFadeSeconds)
+    {
+        var manager = CreateManager(graceSeconds: graceSeconds, fade: fade);
+        manager.StartTimer("s1", Guid.NewGuid(), 1);
+        _clock.Advance(TimeSpan.FromMinutes(1) + JustOver);
+
+        manager.Tick();
+
+        var timer = manager.GetTimer("s1")!;
+        Assert.Equal(expectedFadeSeconds, timer.FadeDurationSeconds);
+        Assert.Equal(expectedFadeSeconds > 0, timer.FadeEnabled);
+    }
+
+    [Fact]
+    public void Timer_survives_the_stop_report_that_precedes_the_next_episode()
+    {
+        // The web client reports Stopped for an ended episode and Playing for the next
+        // one a moment later. A sleep timer must carry over that pair of reports.
+        var manager = CreateManager();
+        var session = _fake.AddSession(playing: true);
+        var started = manager.StartTimer(session.Id, Guid.NewGuid(), 30);
+
+        _fake.RaisePlaybackStopped(session);
+        _clock.Advance(TimeSpan.FromSeconds(2));
+        _fake.RaisePlaybackStart(session);
+        _clock.Advance(Grace + TimeSpan.FromSeconds(1));
+        manager.Tick();
+
+        var timer = manager.GetTimer(session.Id);
+        Assert.NotNull(timer);
+        Assert.Equal(SleepTimerState.Running, timer.State);
+        Assert.Null(timer.InterruptedAt);
+        Assert.Equal(started!.EndTime, timer.EndTime);
+    }
+
+    [Fact]
+    public void Timer_waits_for_the_resume_grace_period_after_a_stop_then_is_dropped()
+    {
+        var manager = CreateManager();
+        var session = _fake.AddSession(playing: true);
+        manager.StartTimer(session.Id, Guid.NewGuid(), 30);
+
+        _fake.RaisePlaybackStopped(session);
+        Assert.Equal(SleepTimerState.Interrupted, manager.GetTimer(session.Id)!.State);
+
+        _clock.Advance(Grace - JustOver);
+        manager.Tick();
+        Assert.NotNull(manager.GetTimer(session.Id));
+
+        _clock.Advance(TimeSpan.FromSeconds(1));
+        manager.Tick();
+        Assert.Null(manager.GetTimer(session.Id));
+    }
+
+    [Fact]
+    public void Resumed_timer_whose_end_time_passed_while_stopped_opens_the_popup()
+    {
+        var manager = CreateManager(graceSeconds: 30);
+        var session = _fake.AddSession(playing: true);
+        manager.StartTimer(session.Id, Guid.NewGuid(), 1);
+
+        _clock.Advance(TimeSpan.FromSeconds(59));
+        _fake.RaisePlaybackStopped(session);
+        _clock.Advance(TimeSpan.FromSeconds(11));
+        _fake.RaisePlaybackStart(session);
+        manager.Tick();
+
+        var timer = manager.GetTimer(session.Id);
+        Assert.NotNull(timer);
+        Assert.Equal(SleepTimerState.PopupPending, timer.State);
+    }
+
+    [Fact]
+    public void Session_end_drops_the_timer_immediately()
+    {
+        var manager = CreateManager();
+        var running = _fake.AddSession(playing: true);
+        var interrupted = _fake.AddSession(playing: true);
+        manager.StartTimer(running.Id, Guid.NewGuid(), 30);
+        manager.StartTimer(interrupted.Id, Guid.NewGuid(), 30);
+        _fake.RaisePlaybackStopped(interrupted);
+
+        _fake.RaiseSessionEnded(running);
+        _fake.RaiseSessionEnded(interrupted);
+
+        Assert.Null(manager.GetTimer(running.Id));
+        Assert.Null(manager.GetTimer(interrupted.Id));
+    }
+
+    [Fact]
+    public void Reading_a_timer_past_its_end_time_already_reports_the_popup()
+    {
+        // The client asks once when its own countdown reaches zero, which can land
+        // before the monitor's next tick. The read itself must move the state on.
+        var manager = CreateManager();
+        manager.StartTimer("s1", Guid.NewGuid(), 1);
+        _clock.Advance(TimeSpan.FromMinutes(1) + JustOver);
+
+        var timer = manager.GetTimer("s1");
+
+        Assert.NotNull(timer);
+        Assert.Equal(SleepTimerState.PopupPending, timer.State);
+        Assert.Equal(Now.AddSeconds(60), timer.PopupDeadline);
+    }
+
+    [Fact]
+    public async Task Reading_past_the_popup_deadline_stops_playback_like_the_monitor()
+    {
+        var manager = CreateManager(graceSeconds: 30);
+        manager.StartTimer("s1", Guid.NewGuid(), 1);
+        _clock.Advance(TimeSpan.FromMinutes(1) + JustOver);
+        manager.Tick();
+        Assert.Equal(SleepTimerState.PopupPending, manager.GetTimer("s1")!.State);
+
+        _clock.Advance(TimeSpan.FromSeconds(30) + JustOver);
+
+        Assert.Null(manager.GetTimer("s1"));
+        await Task.Delay(50);
+        Assert.Equal(PlaystateCommand.Stop, Assert.Single(_fake.Commands).Request.Command);
+    }
+
+    [Fact]
+    public void A_timer_found_long_after_its_end_time_gets_its_grace_period_from_detection()
+    {
+        // Same rule as the monitor: the grace period starts when expiry is first seen,
+        // so a client that reads the state late still gets the full dialog.
+        var manager = CreateManager(graceSeconds: 30);
+        manager.StartTimer("s1", Guid.NewGuid(), 1);
+        _clock.Advance(TimeSpan.FromMinutes(5));
+
+        var timer = manager.GetTimer("s1");
+
+        Assert.NotNull(timer);
+        Assert.Equal(SleepTimerState.PopupPending, timer.State);
+        Assert.Equal(Now.AddSeconds(30), timer.PopupDeadline);
+        Assert.Empty(_fake.Commands);
+    }
+
+    [Fact]
+    public async Task A_stop_during_the_popup_keeps_the_deadline_instead_of_restarting_the_grace()
+    {
+        // Auto-advance in the middle of the "Are you still watching?" window: the
+        // timer has already fired, so the stop/start pair must not hand it a second
+        // grace period the client has no dialog left to show.
+        var manager = CreateManager(graceSeconds: 30);
+        var session = _fake.AddSession(playing: true);
+        manager.StartTimer(session.Id, Guid.NewGuid(), 1);
+        _clock.Advance(TimeSpan.FromMinutes(1) + JustOver);
+        manager.Tick();
+
+        var fired = manager.GetTimer(session.Id)!;
+        Assert.Equal(SleepTimerState.PopupPending, fired.State);
+        var deadline = fired.PopupDeadline;
+
+        _clock.Advance(TimeSpan.FromSeconds(5));
+        _fake.RaisePlaybackStopped(session);
+        _clock.Advance(TimeSpan.FromSeconds(2));
+        _fake.RaisePlaybackStart(session);
+        manager.Tick();
+
+        var after = manager.GetTimer(session.Id)!;
+        Assert.Equal(SleepTimerState.PopupPending, after.State);
+        Assert.Equal(deadline, after.PopupDeadline);
+
+        _clock.Advance(TimeSpan.FromSeconds(25));
+        manager.Tick();
+        await Task.Delay(50);
+
+        Assert.Single(_fake.Commands);
+        Assert.Null(manager.GetTimer(session.Id));
+    }
+
+    [Fact]
+    public void An_interrupted_timer_past_its_grace_is_dropped_on_a_read_too()
+    {
+        // The monitor drops it within a second anyway; a read in that window must not
+        // advertise a countdown that will never be honoured.
+        var manager = CreateManager();
+        var session = _fake.AddSession(playing: true);
+        manager.StartTimer(session.Id, Guid.NewGuid(), 30);
+        _fake.RaisePlaybackStopped(session);
+
+        _clock.Advance(Grace + TimeSpan.FromSeconds(1));
+
+        Assert.Null(manager.GetTimer(session.Id));
+    }
+
+    [Fact]
+    public async Task Concurrent_reads_at_the_popup_deadline_send_one_stop()
+    {
+        // The client asks on every OSD rebuild, and those requests land on their own
+        // threads. One expiry, one Stop command.
+        var manager = CreateManager(graceSeconds: 30);
+        manager.StartTimer("s1", Guid.NewGuid(), 1);
+        _clock.Advance(TimeSpan.FromMinutes(1) + JustOver);
+        manager.Tick();
+        _clock.Advance(TimeSpan.FromSeconds(30) + JustOver);
+
+        var readers = Enumerable.Range(0, 8).Select(_ => Task.Run(() => manager.GetTimer("s1"))).ToArray();
+        await Task.WhenAll(readers);
+        await Task.Delay(100);
+
+        Assert.Single(_fake.Commands);
+    }
+
+    [Fact]
+    public async Task Concurrent_extends_all_land()
+    {
+        // Two "+5m" taps arrive on separate requests, each with its own controller
+        // instance. A lost update shows up as the client and server drifting apart.
+        var manager = CreateManager();
+        manager.StartTimer("s1", Guid.NewGuid(), 30);
+        var before = manager.GetTimer("s1")!.EndTime;
+
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() => manager.ExtendTimer("s1", 5))));
+
+        Assert.Equal(before.AddMinutes(40), manager.GetTimer("s1")!.EndTime);
+    }
+
+    [Fact]
+    public void A_snapshot_cannot_be_used_to_mutate_the_stored_timer()
+    {
+        // Reads hand out copies: the API serialises them outside the manager's lock,
+        // and one caller's mutation must not leak into the next reader.
+        var manager = CreateManager();
+        manager.StartTimer("s1", Guid.NewGuid(), 30);
+        var end = manager.GetTimer("s1")!.EndTime;
+
+        var snapshot = manager.GetTimer("s1")!;
+        snapshot.EndTime = end.AddHours(5);
+        snapshot.State = SleepTimerState.Interrupted;
+
+        var reread = manager.GetTimer("s1")!;
+        Assert.Equal(end, reread.EndTime);
+        Assert.Equal(SleepTimerState.Running, reread.State);
     }
 }
