@@ -23,7 +23,7 @@ async function flush() {
  *   Response for each API call. Defaults to 404 for everything.
  */
 export function createClient(options = {}) {
-  const dom = new JSDOM('<!doctype html><html><body><div class="osdButtons"></div></body></html>', {
+  const dom = new JSDOM('<!doctype html><html><body><div class="osdButtons"></div><video class="htmlvideoplayer"></video></body></html>', {
     url: 'http://jellyfin.local/web/index.html',
     runScripts: 'outside-only',
     pretendToBeVisual: true,
@@ -121,6 +121,7 @@ export function createClient(options = {}) {
     // The wrapper also holds the clear button, so read the countdown element itself.
     osdText: (document.getElementById('sleepTimerOsdCountdown') || {}).textContent || '',
     osdVisible: (document.querySelector('.sleepTimerOsdCountdown') || {}).style?.display,
+    volume: document.querySelector('video').volume,
   });
 
   return { window, document, clock, calls, setServer, advance, startTimer, counts, flush, dom };

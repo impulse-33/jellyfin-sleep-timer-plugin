@@ -94,11 +94,11 @@ To remove the sleep timer button from a device:
 - Click the moon icon again to reopen the panel and use +5m, +15m, +30m, or Cancel
 - Click the X next to the countdown to clear the timer without opening the panel
 
-When the timer reaches zero, an "Are you still watching?" popup appears with a 60-second countdown:
+When the timer reaches zero, an "Are you still watching?" popup appears with a countdown of the configured grace period (60 s by default):
 
-- **Continue Watching** — dismisses the popup, keeps playing
+- **Continue Watching** — cancels the timer and keeps playing
 - **Stop Now** — stops playback immediately
-- **No response** — playback stops after 60 seconds
+- **No response** — the server stops playback when the countdown ends
 - **Escape** — dismisses without stopping (accidental press protection)
 
 ## Configuration

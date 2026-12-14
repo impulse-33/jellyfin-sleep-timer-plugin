@@ -355,16 +355,10 @@
                     }
 
                     // Shows a toast. Jellyfin's module loader is the nicest option, but it
-                    // is not always present (older dashboards, strict CSP): fall back to a
-                    // plain element so the button never looks dead.
-                    function notify(message) {
-                        if (window.require) {
-                            try {
-                                window.require(['toast'], function(toast) { toast(message); });
-                                return;
-                            } catch (e) { /* toast module unavailable */ }
-                        }
-
+                    // is not always present (older dashboards, strict CSP) and its failure
+                    // is asynchronous: fall back to a plain element unless the module has
+                    // actually called back.
+                    function showPlainToast(message) {
                         var t = document.createElement('div');
                         t.textContent = message;
                         t.style.cssText = 'position:fixed;bottom:24px;left:50%;transform:translateX(-50%);' +
@@ -372,6 +366,22 @@
                             'z-index:10001;font-size:0.95rem';
                         document.body.appendChild(t);
                         setTimeout(function() { t.remove(); }, 2500);
+                    }
+
+                    function notify(message) {
+                        var handled = false;
+                        if (window.require) {
+                            try {
+                                window.require(['toast'], function(toast) {
+                                    handled = true;
+                                    toast(message);
+                                });
+                            } catch (e) { /* module unavailable */ }
+                        }
+
+                        setTimeout(function() {
+                            if (!handled) showPlainToast(message);
+                        }, 500);
                     }
 
                     // Wire up button listeners once the DOM has the elements. Bounded:

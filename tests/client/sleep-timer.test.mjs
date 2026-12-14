@@ -228,6 +228,87 @@ test('the panel can extend a timer that has already fired', async () => {
   assert.match(client.counts().osdText, /1[45]:\d\d$/, `countdown is back (saw ${client.counts().osdText})`);
 });
 
+test('a new timer from the panel restores the volume the dialog faded', async () => {
+  // The fade runs on its own engine and has no stop of its own; if starting a new timer
+  // only closed the dialog, playback stayed muted for the whole of that timer.
+  let running = false;
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) {
+        running = true;
+        return started(now, call.body.DurationMinutes);
+      }
+      if (isTimerByUser(call)) {
+        if (!running) return { status: 404 };
+        return {
+          status: 200,
+          body: { SessionId: 's1', State: 'PopupPending', RemainingSeconds: 0, PopupRemainingSeconds: 60, FadeDurationSeconds: 50 },
+        };
+      }
+      return { status: 404 };
+    },
+  });
+
+  await client.startTimer(15);
+  await client.advance(15 * MINUTE + 1000);
+  await client.advance(20 * 1000); // 20 s into a 50 s fade
+
+  assert.equal(client.counts().popup, 1, 'dialog and fade are up');
+  assert.ok(client.counts().volume < 0.9, `volume should be ramping (saw ${client.counts().volume})`);
+
+  client.document.querySelector('.btnSleepTimer').click();
+  await client.flush();
+  client.document.querySelector('.stPreset[data-mins="30"]').click();
+  await client.flush();
+  await client.flush();
+
+  assert.equal(client.counts().popup, 0, 'the dialog is gone with the old timer');
+  assert.equal(client.counts().volume, 1, 'the volume is back to where the viewer left it');
+});
+
+test('cancelling from the panel closes the dialog it belongs to', async () => {
+  // The dialog outlived the timer it described: a cancelled timer still told the viewer
+  // "your sleep timer has ended" and its buttons posted responses for a dead timer.
+  let running = false;
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) {
+        running = true;
+        return started(now, call.body.DurationMinutes);
+      }
+      if (call.method === 'DELETE' && call.path.startsWith('/SleepTimer/Cancel/')) {
+        running = false;
+        return { status: 200, body: { message: 'cancelled' } };
+      }
+      if (isTimerByUser(call)) {
+        if (!running) return { status: 404 };
+        return {
+          status: 200,
+          body: { SessionId: 's1', State: 'PopupPending', RemainingSeconds: 0, PopupRemainingSeconds: 60, FadeDurationSeconds: 0 },
+        };
+      }
+      return { status: 404 };
+    },
+  });
+
+  await client.startTimer(15);
+  await client.advance(15 * MINUTE + 1000);
+  assert.equal(client.counts().popup, 1, 'dialog is up');
+
+  client.document.querySelector('.btnSleepTimer').click();
+  await client.flush();
+  client.document.getElementById('stCancel').click();
+  await client.flush();
+  await client.flush();
+
+  assert.equal(client.counts().popup, 0, 'cancelling closes the dialog');
+  assert.equal(client.counts().osdText, '', 'and the countdown');
+
+  // And it stays gone: no orphaned countdown can bring anything back.
+  await client.advance(30 * 1000);
+  assert.equal(client.counts().popup, 0, 'nothing reappears afterwards');
+});
+
 test('a timer started while the expiry request is in flight survives', async () => {
   // The old countdown's request lands after the viewer started a new timer. Its
   // verdict belongs to the old countdown and must not tear the new one down.

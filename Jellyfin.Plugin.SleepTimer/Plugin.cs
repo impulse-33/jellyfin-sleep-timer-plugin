@@ -15,7 +15,6 @@ namespace Jellyfin.Plugin.SleepTimer;
 /// </summary>
 public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
 {
-    private readonly ILogger<Plugin> _logger;
     private readonly SleepTimerManager _timerManager;
 
     /// <summary>
@@ -31,10 +30,9 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
         : base(applicationPaths, xmlSerializer)
     {
         Instance = this;
-        _logger = logger;
 
         // The manager subscribes to the session events it needs; nothing here holds the
-        // session manager afterwards.
+        // session manager or the logger afterwards.
         _timerManager = new SleepTimerManager(sessionManager, logger);
 
         // Apply current configuration to the timer manager

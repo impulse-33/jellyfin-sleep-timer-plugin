@@ -520,9 +520,9 @@
                 ? new Date(data.endTime).getTime()
                 : Date.now() + minutes * 60 * 1000;
 
-            // A dialog left over from the timer this one replaces has nothing to say now.
-            closePopupUi();
-            popupShown = false;
+            // A dialog left over from the timer this one replaces has nothing to say now —
+            // and any fade it started has to end with it, or the new timer plays muted.
+            dismissDialog();
             startCountdown();
             updateOsdCountdown(minutes * 60);
             notify('Sleep timer set for ' + formatTime(minutes * 60));
@@ -565,12 +565,9 @@
             }
 
             // An extended timer is running again on the server, so a dialog still on
-            // screen is describing a timer that no longer exists: close it (which also
-            // stops its countdown), put the volume back if a fade had started, and count
-            // down to the new end.
-            closePopupUi();
-            popupShown = false;
-            restoreVolume();
+            // screen is describing a timer that no longer exists: dismiss it (which also
+            // stops its countdown and undoes any fade) and count down to the new end.
+            dismissDialog();
 
             if (!sleepTimerInterval) {
                 startCountdown();
@@ -598,6 +595,10 @@
 
         return apiDelete('/SleepTimer/Cancel/' + currentSessionId)
         .then(function() {
+            // The dialog, its countdown and any fade all belong to the timer that just
+            // went away; leaving them up left a cancelled timer still saying "your sleep
+            // timer has ended".
+            dismissDialog();
             sleepTimerEnd = null;
             popupShown = false;
             if (sleepTimerInterval) {
@@ -761,18 +762,28 @@
         if (p) p.remove();
     }
 
+    // The viewer has moved past the dialog — extended the timer, started a new one, or
+    // cancelled: close it, forget it, and put the volume back. The fade runs on its own
+    // engine and would otherwise keep ramping to zero with nothing left to stop into.
+    function dismissDialog() {
+        closePopupUi();
+        popupShown = false;
+        restoreVolume();
+
+        // An expiry read that is still retrying belongs to the dialog that just went away.
+        if (expiryRetryTimer) {
+            clearTimeout(expiryRetryTimer);
+            expiryRetryTimer = null;
+        }
+    }
+
     // Shows the "Are you still watching?" dialog with a countdown.
     // The user can continue watching or stop now. If they don't respond
     // within the timeout, the server will hard-stop playback as a fallback.
     function showStillWatchingPopup(secondsRemaining, fadeSeconds) {
-        var existing = document.getElementById('sleepTimerPopup');
-        if (existing) existing.remove();
-
-        // A re-shown dialog must not leave the previous one's countdown running.
-        if (popupInterval) {
-            clearInterval(popupInterval);
-            popupInterval = null;
-        }
+        // One dialog at a time: this closes an existing node and clears the countdown it
+        // was running, so a re-show cannot inherit a stale interval.
+        closePopupUi();
 
         var remaining = (secondsRemaining === null || secondsRemaining === undefined) ? 60 : secondsRemaining;
 
@@ -809,10 +820,11 @@
         // Same fullscreen rule as the panel: mount where the viewer can actually see it.
         (document.fullscreenElement || document.body).appendChild(popup);
 
-        // Begin the volume fade (if the server says one is active), unless one is
-        // already running: re-showing the dialog mid-fade would otherwise jump the
-        // volume back up and start the ramp again.
-        if (fadeSeconds && fadeSeconds > 0 && !fadeInterval && !fadeTimeUpdateHandler) {
+        // Begin the volume fade (if the server says one is active). Skipped while
+        // originalVolume is set: that means a fade is already under way, or has finished
+        // and is waiting to be restored, and restarting it would jump the volume back to
+        // full for a moment.
+        if (fadeSeconds && fadeSeconds > 0 && originalVolume === null) {
             startVolumeFade(fadeSeconds);
         }
 
@@ -1049,6 +1061,7 @@
         }
         // Fallback: simple toast
         var t = document.createElement('div');
+        t.className = 'sleepTimerToast';
         t.style.cssText = [
             'position:fixed',
             'bottom:80px',
@@ -1168,8 +1181,8 @@
     try { document.addEventListener('visibilitychange', visibilityHandler); } catch (e) { /* noop */ }
 
     // Entering or leaving fullscreen changes which subtree is rendered. Re-parent the
-    // panel and popup so they follow the viewer instead of disappearing while the
-    // player is fullscreen, which is the normal way people watch.
+    // panel, the dialog and any live toast so they follow the viewer instead of
+    // disappearing while the player is fullscreen, which is the normal way people watch.
     var fullscreenHandler = function() {
         var host = document.fullscreenElement || document.body;
         var ids = ['sleepTimerPopup', 'sleepTimerPanel'];
@@ -1177,6 +1190,14 @@
             var el = document.getElementById(ids[i]);
             if (el && el.parentNode !== host) {
                 try { host.appendChild(el); } catch (e) { /* noop */ }
+            }
+        }
+
+        // Toasts carry a class rather than an id (there can be more than one in flight).
+        var toasts = document.querySelectorAll('.sleepTimerToast');
+        for (var j = 0; j < toasts.length; j++) {
+            if (toasts[j].parentNode !== host) {
+                try { host.appendChild(toasts[j]); } catch (e) { /* noop */ }
             }
         }
     };
