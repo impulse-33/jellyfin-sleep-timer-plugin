@@ -71,7 +71,8 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     public override Guid Id => new("a3f1c7d2-8e4b-4f6a-9c1d-2b5e8a7f3d60");
 
     /// <summary>
-    /// Singleton instance — used by the API controller to access the TimerManager.
+    /// Singleton instance — read by <see cref="PluginServiceRegistrator"/> to hand the
+    /// timer manager to the API controller.
     /// </summary>
     public static Plugin? Instance { get; private set; }
 

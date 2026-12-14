@@ -363,7 +363,7 @@ public class SleepTimerManager : IDisposable
     /// One pass over every active timer: start the popup at EndTime, hard-stop at the
     /// popup deadline, and stop immediately when the popup is disabled.
     /// </summary>
-    private void MonitorAllTimersCore()
+    internal void MonitorAllTimersCore()
     {
         var now = DateTime.UtcNow;
 

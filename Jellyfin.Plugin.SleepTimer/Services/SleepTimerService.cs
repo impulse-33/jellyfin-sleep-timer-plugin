@@ -37,16 +37,20 @@ public class SleepTimerService : ControllerBase
     private const int MaxDurationMinutes = 1440;
 
     private readonly ISessionManager _sessionManager;
+    private readonly SleepTimerManager _timerManager;
     private readonly ILogger<SleepTimerService> _logger;
 
     /// <summary>
-    /// Creates the controller.
+    /// Creates the controller. The manager is the plugin's single live instance,
+    /// registered by <see cref="PluginServiceRegistrator"/>.
     /// </summary>
     /// <param name="sessionManager">Jellyfin session manager.</param>
+    /// <param name="timerManager">The plugin's timer manager.</param>
     /// <param name="logger">Logger.</param>
-    public SleepTimerService(ISessionManager sessionManager, ILogger<SleepTimerService> logger)
+    public SleepTimerService(ISessionManager sessionManager, SleepTimerManager timerManager, ILogger<SleepTimerService> logger)
     {
         _sessionManager = sessionManager;
+        _timerManager = timerManager;
         _logger = logger;
     }
 
@@ -110,13 +114,7 @@ public class SleepTimerService : ControllerBase
             return Forbid();
         }
 
-        var manager = Plugin.Instance?.TimerManager;
-        if (manager == null)
-        {
-            return StatusCode(503, "Sleep Timer plugin not initialized");
-        }
-
-        return Ok(manager.GetAllTimers().Select(ToDto).ToList());
+        return Ok(_timerManager.GetAllTimers().Select(ToDto).ToList());
     }
 
     /// <summary>
@@ -128,19 +126,13 @@ public class SleepTimerService : ControllerBase
     [Route("Timer/{sessionId}")]
     public IActionResult GetTimer(string sessionId)
     {
-        var manager = Plugin.Instance?.TimerManager;
-        if (manager == null)
-        {
-            return StatusCode(503, "Sleep Timer plugin not initialized");
-        }
-
         var callerId = CallerUserId();
         if (callerId == null)
         {
             return Unauthorized(new { message = "No user identity on the request." });
         }
 
-        var timer = manager.GetTimer(sessionId);
+        var timer = _timerManager.GetTimer(sessionId);
         if (timer == null || !MayActOn(timer.UserId, callerId.Value))
         {
             return NotFound();
@@ -158,12 +150,6 @@ public class SleepTimerService : ControllerBase
     [Route("TimerByUser/{userId}")]
     public IActionResult GetTimerByUser(string userId)
     {
-        var manager = Plugin.Instance?.TimerManager;
-        if (manager == null)
-        {
-            return StatusCode(503, "Sleep Timer plugin not initialized");
-        }
-
         if (!Guid.TryParse(userId, out var uid))
         {
             return BadRequest("Invalid user ID format.");
@@ -180,7 +166,7 @@ public class SleepTimerService : ControllerBase
             return NotFound();
         }
 
-        var timer = manager.GetAllTimers().FirstOrDefault(t => t.UserId == uid);
+        var timer = _timerManager.GetAllTimers().FirstOrDefault(t => t.UserId == uid);
         if (timer == null)
         {
             return NotFound();
@@ -198,12 +184,6 @@ public class SleepTimerService : ControllerBase
     [Route("Start")]
     public IActionResult StartTimer([FromBody] StartTimerRequest request)
     {
-        var manager = Plugin.Instance?.TimerManager;
-        if (manager == null)
-        {
-            return StatusCode(503, "Sleep Timer plugin not initialized");
-        }
-
         var callerId = CallerUserId();
         if (callerId == null)
         {
@@ -240,7 +220,7 @@ public class SleepTimerService : ControllerBase
             }
         }
 
-        manager.StartTimer(session.Id, callerId.Value, request.DurationMinutes);
+        _timerManager.StartTimer(session.Id, callerId.Value, request.DurationMinutes);
 
         return Ok(new
         {
@@ -259,19 +239,13 @@ public class SleepTimerService : ControllerBase
     [Route("Cancel/{sessionId}")]
     public IActionResult CancelTimer(string sessionId)
     {
-        var manager = Plugin.Instance?.TimerManager;
-        if (manager == null)
-        {
-            return StatusCode(503, "Sleep Timer plugin not initialized");
-        }
-
         var callerId = CallerUserId();
         if (callerId == null)
         {
             return Unauthorized(new { message = "No user identity on the request." });
         }
 
-        var timer = manager.GetTimer(sessionId);
+        var timer = _timerManager.GetTimer(sessionId);
         if (timer == null)
         {
             return NotFound("No sleep timer for that session.");
@@ -288,7 +262,7 @@ public class SleepTimerService : ControllerBase
             return NotFound("No sleep timer for that session.");
         }
 
-        manager.CancelTimer(sessionId);
+        _timerManager.CancelTimer(sessionId);
         return Ok(new { message = "Sleep timer cancelled" });
     }
 
@@ -301,12 +275,6 @@ public class SleepTimerService : ControllerBase
     [Route("Extend")]
     public IActionResult ExtendTimer([FromBody] ExtendTimerRequest request)
     {
-        var manager = Plugin.Instance?.TimerManager;
-        if (manager == null)
-        {
-            return StatusCode(503, "Sleep Timer plugin not initialized");
-        }
-
         var callerId = CallerUserId();
         if (callerId == null)
         {
@@ -333,13 +301,13 @@ public class SleepTimerService : ControllerBase
             return BadRequest("No active session found for the current user.");
         }
 
-        var timer = manager.GetTimer(sessionId);
+        var timer = _timerManager.GetTimer(sessionId);
         if (timer == null || !MayActOn(timer.UserId, callerId.Value))
         {
             return NotFound("No sleep timer for that session.");
         }
 
-        if (!manager.ExtendTimer(sessionId, request.AdditionalMinutes))
+        if (!_timerManager.ExtendTimer(sessionId, request.AdditionalMinutes))
         {
             // The manager refuses invalid or missing timers. Reporting success here used
             // to advance the client's own countdown while the server had nothing to
@@ -359,12 +327,6 @@ public class SleepTimerService : ControllerBase
     [Route("PopupResponse")]
     public IActionResult PopupResponse([FromBody] PopupResponseRequest request)
     {
-        var manager = Plugin.Instance?.TimerManager;
-        if (manager == null)
-        {
-            return StatusCode(503, "Sleep Timer plugin not initialized");
-        }
-
         var callerId = CallerUserId();
         if (callerId == null)
         {
@@ -391,13 +353,13 @@ public class SleepTimerService : ControllerBase
             return BadRequest("No active session found for the current user.");
         }
 
-        var timer = manager.GetTimer(sessionId);
+        var timer = _timerManager.GetTimer(sessionId);
         if (timer == null || !MayActOn(timer.UserId, callerId.Value))
         {
             return NotFound("No sleep timer for that session.");
         }
 
-        manager.HandlePopupResponse(sessionId, request.Action);
+        _timerManager.HandlePopupResponse(sessionId, request.Action);
         return Ok(new { message = $"Popup response: {request.Action}" });
     }
 }

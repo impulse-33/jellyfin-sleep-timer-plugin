@@ -5,6 +5,7 @@ using MediaBrowser.Controller.Plugins;
 using Microsoft.AspNetCore.Builder;
 using Microsoft.AspNetCore.Hosting;
 using Microsoft.Extensions.DependencyInjection;
+using Microsoft.Extensions.DependencyInjection.Extensions;
 
 namespace Jellyfin.Plugin.SleepTimer;
 
@@ -22,6 +23,12 @@ public class PluginServiceRegistrator : IPluginServiceRegistrator
         // request from one instance, which becomes a captive-dependency bug the first
         // time a scoped service is injected.
         serviceCollection.AddTransient<SleepTimerService>();
+
+        // The manager is created with the plugin instance and lives as long as the server.
+        // The factory runs on first request. A plugin whose constructor failed never sets
+        // Instance; say so in the exception instead of a bare null reference.
+        serviceCollection.TryAddSingleton(_ => Plugin.Instance?.TimerManager
+            ?? throw new InvalidOperationException("Sleep Timer plugin is not loaded; check the plugin load errors in the server log."));
 
         // Register middleware via IStartupFilter so it runs in the pipeline
         serviceCollection.AddTransient<IStartupFilter, SleepTimerStartupFilter>();
