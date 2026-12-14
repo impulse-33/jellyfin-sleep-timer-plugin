@@ -277,6 +277,9 @@ public class SleepTimerServiceTests
 
         Assert.Equal(200, result.Status());
         Assert.Equal(recent.Id, result.Fields()["sessionId"]);
+
+        // The device is taken from the session, not from the missing claim.
+        Assert.Equal("tablet", Create(_alice, deviceId: string.Empty).GetTimer(recent.Id).Fields()["DeviceId"]);
     }
 
     [Fact]

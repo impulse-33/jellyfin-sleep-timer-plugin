@@ -140,6 +140,55 @@ test('an extend follows the end time the server returns', async () => {
   assert.match(client.counts().osdText, /2:0\d$/, `countdown follows the server end time (saw ${client.counts().osdText})`);
 });
 
+test('a dialog closed by an extend cannot take the next one down with it', async () => {
+  // Guards the invariant that one dialog's countdown can never close a later dialog.
+  // The leak itself (an interval scheduled by a dialog that was removed by an extend)
+  // was invisible while the handle was dialog-local; the module-scope owner is what
+  // makes it clearable, and this is the behaviour that must hold either way.
+  let running = false;
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) {
+        running = true;
+        return started(now, call.body.DurationMinutes);
+      }
+      if (call.method === 'POST' && call.path === '/SleepTimer/Extend') {
+        // A short extension, so the next dialog appears while the old one's countdown
+        // is still ticking.
+        return { status: 200, body: { message: 'extended', endTime: new Date(now + 5 * 1000).toISOString() } };
+      }
+      if (isTimerByUser(call)) {
+        if (!running) return { status: 404 };
+        return {
+          status: 200,
+          body: { SessionId: 's1', State: 'PopupPending', RemainingSeconds: 0, PopupRemainingSeconds: 30, FadeDurationSeconds: 0 },
+        };
+      }
+      return { status: 404 };
+    },
+  });
+
+  await client.startTimer(15);
+  await client.advance(15 * MINUTE + 1000);
+  assert.equal(client.counts().popup, 1, 'first dialog is up');
+
+  client.document.querySelector('.btnSleepTimer').click();
+  await client.flush();
+  client.document.getElementById('stAdd15').click();
+  await client.flush();
+  await client.flush();
+  assert.equal(client.counts().popup, 0, 'extend closes the first dialog');
+
+  // The 5-second extension expires: the second dialog opens while the first dialog's
+  // countdown would still have been running.
+  await client.advance(6 * 1000);
+  assert.equal(client.counts().popup, 1, 'second dialog is up');
+
+  // Past the point where the first dialog's countdown would have expired.
+  await client.advance(25 * 1000);
+  assert.equal(client.counts().popup, 1, 'the second dialog survives the first one\'s timer');
+});
+
 test('the panel can extend a timer that has already fired', async () => {
   // The dialog covers the player, not the panel, and "+15m" is the natural answer to
   // "still watching?". The controls used to be bound only while the countdown was above

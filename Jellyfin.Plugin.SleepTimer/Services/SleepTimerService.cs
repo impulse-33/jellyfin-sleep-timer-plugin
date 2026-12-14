@@ -215,6 +215,7 @@ public class SleepTimerService : ControllerBase
         var timer = candidates
             .OrderByDescending(t => !string.IsNullOrEmpty(deviceId) && t.DeviceId == deviceId)
             .ThenByDescending(t => t.StartTime)
+            .ThenByDescending(t => t.SessionId, StringComparer.Ordinal)
             .FirstOrDefault();
         if (timer == null)
         {

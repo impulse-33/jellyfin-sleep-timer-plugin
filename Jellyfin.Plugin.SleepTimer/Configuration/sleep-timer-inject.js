@@ -519,6 +519,9 @@
             sleepTimerEnd = data && data.endTime
                 ? new Date(data.endTime).getTime()
                 : Date.now() + minutes * 60 * 1000;
+
+            // A dialog left over from the timer this one replaces has nothing to say now.
+            closePopupUi();
             popupShown = false;
             startCountdown();
             updateOsdCountdown(minutes * 60);
@@ -562,10 +565,10 @@
             }
 
             // An extended timer is running again on the server, so a dialog still on
-            // screen is describing a timer that no longer exists: close it, put the
-            // volume back if a fade had started, and count down to the new end.
-            var popup = document.getElementById('sleepTimerPopup');
-            if (popup) popup.remove();
+            // screen is describing a timer that no longer exists: close it (which also
+            // stops its countdown), put the volume back if a fade had started, and count
+            // down to the new end.
+            closePopupUi();
             popupShown = false;
             restoreVolume();
 
@@ -743,6 +746,19 @@
     // "Are you still watching?" popup
     // ------------------------------------------------------------------
 
+    // Tears the dialog down and stops its countdown. Callers decide what happens to the
+    // timer itself; this only closes the UI. One owner for the interval, so an extend, a
+    // new timer or a re-sync cannot leave a detached dialog's timer running into the next
+    // one — the stale interval would clear the *new* dialog's countdown when it expired.
+    function closePopupUi() {
+        if (popupInterval) {
+            clearInterval(popupInterval);
+            popupInterval = null;
+        }
+        var p = document.getElementById('sleepTimerPopup');
+        if (p) p.remove();
+    }
+
     // Shows the "Are you still watching?" dialog with a countdown.
     // The user can continue watching or stop now. If they don't respond
     // within the timeout, the server will hard-stop playback as a fallback.
@@ -750,9 +766,7 @@
         var existing = document.getElementById('sleepTimerPopup');
         if (existing) existing.remove();
 
-        // A re-shown dialog must not leave the previous one's countdown running: it
-        // would keep decrementing a detached node and its timeout would fire a second
-        // "popup expired" handling against whatever is on screen by then.
+        // A re-shown dialog must not leave the previous one's countdown running.
         if (popupInterval) {
             clearInterval(popupInterval);
             popupInterval = null;
@@ -803,12 +817,7 @@
         // Removes the dialog and stops its countdown. The caller decides whether the
         // timer itself should end; this only tears down the UI.
         function closePopup() {
-            if (popupInterval) {
-                clearInterval(popupInterval);
-                popupInterval = null;
-            }
-            var p = document.getElementById('sleepTimerPopup');
-            if (p) p.remove();
+            closePopupUi();
         }
 
         // Tells the server what the viewer chose. UserId is sent for older servers
@@ -1123,8 +1132,7 @@
         if (countdown) countdown.remove();
         var panel = document.getElementById('sleepTimerPanel');
         if (panel) panel.remove();
-        var popup = document.getElementById('sleepTimerPopup');
-        if (popup) popup.remove();
+        closePopupUi();
         sleepTimerEnd = null;
         currentSessionId = null;
         popupShown = false;
