@@ -1,9 +1,9 @@
 # Manual testing — Sleep Timer 2.2.0
 
 What the automated tests cover: 109 xUnit tests (timer state machine, authorization,
-timer identity and state guards, middleware injection, release metadata) and 17 jsdom
-client tests (`tests/client`, the expiry/dialog state machine and the autoloader against
-a stubbed server). Both run in CI.
+timer identity and state guards, middleware injection, release metadata) and 21 jsdom
+client tests (`tests/client`: the expiry/dialog state machine, the autoloader, the
+config page's auth header and clamp, against stubbed servers). Both run in CI.
 
 What they cannot cover is below: the real web client, the real player, a real browser
 playing real media, and two devices at once. Every box here is something only a person

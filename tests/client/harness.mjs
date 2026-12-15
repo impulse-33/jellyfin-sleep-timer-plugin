@@ -58,13 +58,22 @@ export function createClient(options = {}) {
     serverAddress: () => 'http://jellyfin.local',
     accessToken: () => 'token',
     getCurrentUserId: () => USER_ID,
+    clientName: () => 'Jellyfin Web',
+    deviceName: () => 'Test Device',
+    deviceId: () => 'device-1',
+    applicationVersion: () => '12.4.0',
   };
 
   const calls = [];
   let server = options.server || (() => ({ status: 404 }));
   window.fetch = async (url, init = {}) => {
     const path = String(url).replace('http://jellyfin.local', '');
-    const call = { method: init.method || 'GET', path, body: init.body ? JSON.parse(init.body) : null };
+    const call = {
+      method: init.method || 'GET',
+      path,
+      body: init.body ? JSON.parse(init.body) : null,
+      headers: init.headers || {},
+    };
     calls.push(call);
     const answer = await server(call, clock.now);
     return {

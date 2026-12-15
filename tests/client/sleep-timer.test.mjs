@@ -644,3 +644,49 @@ test('C6: a volume restore survives the player being re-rendered at that moment'
   await client.advance(3000);
   assert.equal(newVideo.volume, 0.4, 'the original volume is restored onto the new element');
 });
+
+test('C8: API requests carry the MediaBrowser Authorization header Jellyfin 12 accepts', async () => {
+  // Jellyfin 12 disables legacy authorization: X-Emby-Token alone answers 401, so the
+  // token must also be in the MediaBrowser Authorization header (which the legacy
+  // header stays beside for 10.x / 12.0-12.3 servers).
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) {
+        return { status: 200, body: { sessionId: 's1', endTime: new Date(now + 15 * MINUTE).toISOString(), timerId: 't1' } };
+      }
+      return { status: 404 };
+    },
+  });
+
+  await client.startTimer(15);
+  const post = client.calls.find((c) => c.method === 'POST' && c.path === '/SleepTimer/Start');
+  const auth = post.headers.Authorization || '';
+
+  assert.match(auth, /^MediaBrowser /, 'MediaBrowser Authorization header present');
+  assert.match(auth, /Token="token"/);
+  assert.match(auth, /DeviceId="device-1"/);
+  assert.match(auth, /Client="Jellyfin Web"/);
+  assert.match(auth, /Device="Test Device"/);
+  assert.match(auth, /Version="12\.4\.0"/);
+  assert.equal(post.headers['X-Emby-Token'], 'token', 'legacy header kept for older servers');
+});
+
+test('C8b: quotes in ApiClient values cannot break the authorization header', async () => {
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) {
+        return { status: 200, body: { sessionId: 's1', endTime: new Date(now + 15 * MINUTE).toISOString(), timerId: 't1' } };
+      }
+      return { status: 404 };
+    },
+  });
+  client.window.ApiClient.deviceName = () => 'Living "Room" TV';
+  client.window.ApiClient.serverAddress = () => 'http://jellyfin.local';
+
+  await client.startTimer(15);
+  const post = client.calls.find((c) => c.method === 'POST' && c.path === '/SleepTimer/Start');
+  const auth = post.headers.Authorization || '';
+
+  assert.match(auth, /^MediaBrowser /);
+  assert.match(auth, /Device="Living Room TV"/, 'quotes stripped from the quoted-string value');
+});

@@ -94,10 +94,41 @@
         return '';
     }
 
-    // Builds headers with the Emby auth token for API requests
+    // Reads one value from ApiClient without letting a missing or throwing accessor
+    // break the header.
+    function apiValue(api, name, fallback) {
+        try {
+            if (api && typeof api[name] === 'function') {
+                var value = api[name]();
+                if (value) return value;
+            }
+        } catch (e) { /* fall through to the default */ }
+        return fallback;
+    }
+
+    // Values are interpolated into a quoted-string; a quote or newline inside a device
+    // name would end the value early and get the whole Authorization header rejected.
+    function authValue(value) {
+        return String(value === null || value === undefined ? '' : value)
+            .replace(/"/g, '')
+            .replace(/[\r\n]/g, ' ');
+    }
+
+    // Builds the auth headers. Jellyfin 12 disables legacy authorization, so
+    // X-Emby-Token on its own answers 401: the token has to travel in the MediaBrowser
+    // Authorization header. The legacy header stays alongside for 10.x / 12.0-12.3.
     function authHeaders() {
+        var api = getApi();
+        var token = getAuthToken();
         return {
-            'X-Emby-Token': getAuthToken(),
+            'Authorization': 'MediaBrowser ' + [
+                'Client="' + authValue(apiValue(api, 'clientName', 'Jellyfin Sleep Timer')) + '"',
+                'Device="' + authValue(apiValue(api, 'deviceName', 'Jellyfin Web')) + '"',
+                'DeviceId="' + authValue(apiValue(api, 'deviceId', '')) + '"',
+                'Version="' + authValue(apiValue(api, 'applicationVersion', '1.0')) + '"',
+                'Token="' + authValue(token) + '"'
+            ].join(', '),
+            'X-Emby-Token': token,
             'Content-Type': 'application/json'
         };
     }
