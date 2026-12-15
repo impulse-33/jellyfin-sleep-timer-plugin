@@ -143,7 +143,7 @@ POST /SleepTimer/PopupResponse
 
 Action can be "continue" (user dismissed the popup, keep playing) or "stop" (user clicked Stop Now). A popup that is simply ignored needs no report: the server stops playback itself when the grace period ends.
 
-Every endpoint acts on the authenticated caller. `UserId` is accepted in request bodies for older clients and ignored.
+Every endpoint acts on the authenticated caller. `UserId` is accepted in request bodies for older clients and ignored. A popup response is only accepted while the timer is awaiting the dialog answer (404 otherwise). Timer reads return a `TimerId`; sending it back on `Extend`, `PopupResponse` (`TimerId` field) or `Cancel` (`?TimerId=`) makes the request apply only to that timer instance — a dialog or panel left open across a replacement cannot stop or cancel the new timer. Older clients that omit it keep working.
 
 ## Architecture
 
@@ -161,7 +161,7 @@ On page load, the client syncs with the server via `GET /SleepTimer/TimerByUser/
 
 ## Tech Stack
 
-- Backend: C# / .NET 10, Jellyfin Plugin SDK 12.0
+- Backend: C# / .NET 10, Jellyfin plugin packages 12.4.0
 - Frontend: Vanilla JavaScript, embedded in DLL as resources
 
 ## License

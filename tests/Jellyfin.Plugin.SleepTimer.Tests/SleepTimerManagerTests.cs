@@ -225,6 +225,27 @@ public class SleepTimerManagerTests : IDisposable
     }
 
     [Fact]
+    public void Disposed_manager_unsubscribes_and_forgets_its_timers()
+    {
+        var manager = CreateManager();
+        var session = _fake.AddSession(playing: true);
+        manager.StartTimer(session.Id, Guid.NewGuid(), 30);
+
+        manager.Dispose();
+        _fake.RaisePlaybackStopped(session);
+
+        Assert.Null(manager.GetTimer(session.Id));
+    }
+
+    [Fact]
+    public void The_plugin_can_be_disposed()
+    {
+        // Plugin owns the manager, and the manager owns a 1 s timer and three session
+        // event subscriptions; without IDisposable none of that is ever released.
+        Assert.True(typeof(IDisposable).IsAssignableFrom(typeof(Plugin)));
+    }
+
+    [Fact]
     public async Task Monitor_stops_immediately_when_the_popup_is_disabled()
     {
         var manager = CreateManager(graceSeconds: 0, popup: false);

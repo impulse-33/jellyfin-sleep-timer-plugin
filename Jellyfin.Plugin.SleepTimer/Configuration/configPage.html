@@ -181,12 +181,18 @@
 
                 <script>
                     // --- API helpers ---
+                    // Resolves Jellyfin's API client, whichever global currently carries it.
+                    function getApi() {
+                        if (window.ApiClient) return window.ApiClient;
+                        if (window.Connections && window.Connections.currentApiClient) {
+                            return window.Connections.currentApiClient();
+                        }
+                        return null;
+                    }
+
                     // Resolve the Jellyfin server address from ApiClient or location fallback
                     function getApiBase() {
-                        var api = window.ApiClient;
-                        if (!api && window.Connections && window.Connections.currentApiClient) {
-                            api = window.Connections.currentApiClient();
-                        }
+                        var api = getApi();
                         if (api && api.serverAddress) {
                             return api.serverAddress().replace(/\/+$/, '');
                         }
@@ -195,10 +201,7 @@
 
                     // Extract the auth token from ApiClient
                     function getAuthToken() {
-                        var api = window.ApiClient;
-                        if (!api && window.Connections && window.Connections.currentApiClient) {
-                            api = window.Connections.currentApiClient();
-                        }
+                        var api = getApi();
                         if (api && api.accessToken) return api.accessToken();
                         return '';
                     }
@@ -216,6 +219,7 @@
                     // Uses Jellyfin's built-in plugin configuration API.
                     // GET  /Plugins/{guid}/Configuration -> current config JSON
                     // POST /Plugins/{guid}/Configuration -> save config JSON
+                    // Must match Plugin.PluginGuid (ReleaseMetadataTests asserts it).
                     var PLUGIN_GUID = 'a3f1c7d2-8e4b-4f6a-9c1d-2b5e8a7f3d60';
 
                     // Writes a short status line under the save button and clears it again.
@@ -254,11 +258,17 @@
 
                     // Writes the form back to the plugin's configuration. Values are
                     // clamped here as well as on the server so a typo cannot post a
-                    // grace period or duration the manager would reject.
+                    // grace period the manager would reject.
                     function saveServerConfig() {
-                        var grace = parseInt(document.getElementById('popupGracePeriod').value, 10);
+                        var graceInput = document.getElementById('popupGracePeriod');
+                        // The input's max attribute is this page's only copy of the cap; it
+                        // must match PluginConfiguration.MaxPopupGracePeriodSeconds (asserted
+                        // by ReleaseMetadataTests).
+                        var graceMax = parseInt(graceInput.max, 10);
+                        if (isNaN(graceMax) || graceMax < 0) graceMax = 0;
+                        var grace = parseInt(graceInput.value, 10);
                         if (isNaN(grace) || grace < 0) grace = 0;
-                        if (grace > 300) grace = 300;
+                        if (grace > graceMax) grace = graceMax;
 
                         // Field names must match PluginConfiguration property names exactly
                         var body = {
@@ -286,6 +296,7 @@
                     // --- Install / Uninstall ---
                     // Installs are per-device via localStorage. The middleware-injected
                     // auto-loader checks this flag on every page load.
+                    // Must match the key sleeptimer-autoloader.js reads.
                     var INJECT_KEY = 'sleeptimer_installed';
 
                     // Injects the client script into the top window

@@ -13,7 +13,7 @@ namespace Jellyfin.Plugin.SleepTimer;
 /// Registers the API controller, middleware, and web config page.
 /// Stops playback after a user-defined duration with a grace-period popup.
 /// </summary>
-public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
+public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages, IDisposable
 {
     private readonly SleepTimerManager _timerManager;
 
@@ -64,10 +64,27 @@ public class Plugin : BasePlugin<PluginConfiguration>, IHasWebPages
     }
 
     /// <inheritdoc />
-    public override string Name => "Sleep Timer";
+    public void Dispose()
+    {
+        ConfigurationChanged -= OnConfigurationChangedHandler;
+        _timerManager.Dispose();
+        if (Instance == this)
+        {
+            Instance = null;
+        }
+    }
 
     /// <inheritdoc />
-    public override Guid Id => new("a3f1c7d2-8e4b-4f6a-9c1d-2b5e8a7f3d60");
+    public override string Name => "Sleep Timer";
+
+    /// <summary>
+    /// The plugin's GUID. manifest.json, build.yaml and the config page's PLUGIN_GUID
+    /// identify the plugin by this value; a mismatch installs as a second plugin.
+    /// </summary>
+    public static readonly Guid PluginGuid = new("a3f1c7d2-8e4b-4f6a-9c1d-2b5e8a7f3d60");
+
+    /// <inheritdoc />
+    public override Guid Id => PluginGuid;
 
     /// <summary>
     /// Singleton instance — read by <see cref="PluginServiceRegistrator"/> to hand the

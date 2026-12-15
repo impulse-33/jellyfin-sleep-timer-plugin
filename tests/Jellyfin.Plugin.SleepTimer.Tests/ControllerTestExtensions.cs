@@ -2,7 +2,6 @@ using System.Security.Claims;
 using Microsoft.AspNetCore.Http;
 using Microsoft.AspNetCore.Mvc;
 using Microsoft.AspNetCore.Mvc.Controllers;
-using Microsoft.Extensions.Logging.Abstractions;
 using Jellyfin.Plugin.SleepTimer.Services;
 
 namespace Jellyfin.Plugin.SleepTimer.Tests;

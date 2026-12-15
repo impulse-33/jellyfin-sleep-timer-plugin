@@ -229,6 +229,46 @@ public class SleepTimerMiddlewareTests
     }
 
     [Fact]
+    public async Task A_rejected_prefix_is_logged_without_control_characters()
+    {
+        // The path is percent-decoded on arrival, so a %0A in it would otherwise put a
+        // forged line in the server log (Debug level, but still a log).
+        var logger = new ListLogger<SleepTimerMiddleware>();
+        var context = new DefaultHttpContext();
+        context.Request.Method = "GET";
+        context.Request.Path = "/evil\ninjected/web/";
+        context.Response.Body = new MemoryStream();
+        var middleware = new SleepTimerMiddleware(_ => Task.CompletedTask, logger);
+
+        await middleware.InvokeAsync(context);
+
+        Assert.NotEmpty(logger.Messages);
+        Assert.All(logger.Messages, message =>
+        {
+            Assert.DoesNotContain('\n', message);
+            Assert.DoesNotContain('\r', message);
+        });
+    }
+
+    private sealed class ListLogger<T> : Microsoft.Extensions.Logging.ILogger<T>
+    {
+        public List<string> Messages { get; } = new();
+
+        public IDisposable? BeginScope<TState>(TState state)
+            where TState : notnull => null;
+
+        public bool IsEnabled(Microsoft.Extensions.Logging.LogLevel logLevel) => true;
+
+        public void Log<TState>(
+            Microsoft.Extensions.Logging.LogLevel logLevel,
+            Microsoft.Extensions.Logging.EventId eventId,
+            TState state,
+            Exception? exception,
+            Func<TState, Exception?, string> formatter)
+            => Messages.Add(formatter(state, exception));
+    }
+
+    [Fact]
     public async Task A_base_url_containing_a_dot_still_resolves()
     {
         var result = await Run("GET", "/media.local/web/", null, Html("<html><body></body></html>"));

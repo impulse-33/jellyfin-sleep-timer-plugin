@@ -215,7 +215,7 @@ public class SleepTimerMiddleware
                     return true;
                 }
 
-                _logger.LogDebug("Sleep Timer: not injecting into {Path} — PathBase {PathBase} is not a plain path prefix", path, pathBase);
+                _logger.LogDebug("Sleep Timer: not injecting into {Path} — PathBase {PathBase} is not a plain path prefix", SanitizeForLog(path), SanitizeForLog(pathBase));
             }
 
             return false;
@@ -243,10 +243,27 @@ public class SleepTimerMiddleware
 
             // Skipped rather than risk embedding it. Debug, not warning: any request
             // with a /web/ segment can reach this line, so a warning would be noise.
-            _logger.LogDebug("Sleep Timer: not injecting into {Path} — the segment before /web/ is not a plain path prefix", path);
+            _logger.LogDebug("Sleep Timer: not injecting into {Path} — the segment before /web/ is not a plain path prefix", SanitizeForLog(path));
         }
 
         return false;
+    }
+
+    /// <summary>
+    /// Makes a request-derived string safe to log: <c>Request.Path</c> is percent-decoded,
+    /// so a <c>%0A</c> in it would otherwise put a forged line in the server log.
+    /// </summary>
+    /// <param name="value">String to log.</param>
+    /// <returns>Control characters replaced with '?'.</returns>
+    private static string SanitizeForLog(string value)
+    {
+        var builder = new StringBuilder(value.Length);
+        foreach (var c in value)
+        {
+            builder.Append(char.IsControl(c) ? '?' : c);
+        }
+
+        return builder.ToString();
     }
 
     /// <summary>

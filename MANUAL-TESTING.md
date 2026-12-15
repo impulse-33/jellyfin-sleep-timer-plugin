@@ -1,8 +1,9 @@
 # Manual testing — Sleep Timer 2.2.0
 
-What the automated tests cover: 88 xUnit tests (timer state machine, authorization,
-middleware injection) and 9 jsdom client tests (`tests/client`, the expiry/dialog
-state machine against a stubbed server). Both run in CI.
+What the automated tests cover: 109 xUnit tests (timer state machine, authorization,
+timer identity and state guards, middleware injection, release metadata) and 17 jsdom
+client tests (`tests/client`, the expiry/dialog state machine and the autoloader against
+a stubbed server). Both run in CI.
 
 What they cannot cover is below: the real web client, the real player, a real browser
 playing real media, and two devices at once. Every box here is something only a person
@@ -36,6 +37,8 @@ systemctl restart jellyfin        # or restart the container
       (A compressed document means the middleware cannot inject; the button would be missing.)
 - [ ] Reload the page mid-playback. The button returns without re-installing, and a
       running timer's countdown is restored from the server.
+- [ ] Reload the page in the last second of a timer (about 0.5 s before zero): the
+      countdown appears and the dialog shows at zero, rather than nothing happening.
 - [ ] While playing, switch the subtitle (or audio) track to force the player to rebuild
       the OSD. The button and the countdown survive the rebuild.
 
@@ -56,11 +59,17 @@ systemctl restart jellyfin        # or restart the container
 - [ ] **Stop Now** stops playback within about a second.
 - [ ] **Ignore the dialog**: playback stops when its countdown reaches zero, and no
       second dialog appears afterwards.
+- [ ] After that hard stop, click the moon button: the panel shows the presets only — no
+      `0:00` header and no +5m/+15m/+30m/Cancel row.
 - [ ] **Escape** dismisses it without stopping.
 - [ ] Open the panel while the dialog is up and press +15m: the dialog closes, the
       countdown comes back, playback continues.
 - [ ] Open the panel while the dialog is up and press Cancel: the dialog closes and the
       countdown is gone.
+- [ ] With two tabs on the same player: start a 1-minute timer in one; when its
+      countdown reaches zero in the other, extend it from the first tab during the next
+      ~20 s. The second tab's countdown returns and the dialog appears at the new end
+      (it must not silently disappear).
 
 ## 4. Episode auto-advance (the case this release exists for)
 
