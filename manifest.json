@@ -8,6 +8,14 @@
         "category": "General",
         "versions": [
             {
+                "version": "2.2.1.0",
+                "changelog": "Fixes the player button and settings page on Jellyfin 12.4: their API calls carried only the legacy token header, which the server no longer accepts, so every action was rejected with 401; requests now send the authorization header Jellyfin 12 expects. A dialog whose countdown runs out no longer leaves a dead 0:00 countdown and +5m/Cancel controls behind in the panel, and a cancel or extend the server answers with 404 clears the player's state instead of keeping a timer the server has forgotten. A timer extended from another client while this one waits out its expiry window keeps counting down and still shows its dialog, and reloading the page in the last second before a timer ends no longer loses it. Timers carry an id: a dialog or panel left open across a replacement cannot stop, extend or cancel the new timer, popup answers are only accepted while the dialog is up, and remaining seconds round up so a live timer is never reported at zero. The settings page authenticates against Jellyfin 12 and reads the grace limit from a single source. Requires Jellyfin 12.4.",
+                "targetAbi": "12.4.0.0",
+                "sourceUrl": "https://github.com/impulse-33/jellyfin-sleep-timer-plugin/releases/download/v2.2.1/sleep-timer-2.2.1.zip",
+                "checksum": "083f1e45e211c0974725c1e025900dba",
+                "timestamp": "2026-12-15T20:57:09Z"
+            },
+            {
                 "version": "2.2.0.0",
                 "changelog": "A timer that survives the binge: when an episode ends and the next one starts, the timer keeps running and is only dropped if playback does not come back. Each device gets its own timer, so setting one on the phone no longer overwrites the TV's, and a timer an administrator sets on someone's session belongs to that user. Extends are capped at 24 hours and the player follows the end time the server reports. The player no longer leaves a countdown or a dialog behind after a cancel, an extend or a stopped playback, the volume fade is undone when a timer is extended or replaced, and toasts stay visible in fullscreen. The injected loader works behind a reverse-proxy base path and with compression in front of Jellyfin, a read exactly at the expiry moment no longer reports a stale state, and configuration is clamped server-side. Requires Jellyfin 12.4.",
                 "targetAbi": "12.4.0.0",

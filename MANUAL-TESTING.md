@@ -1,7 +1,7 @@
-# Manual testing — Sleep Timer 2.2.0
+# Manual testing — Sleep Timer 2.2.1
 
-What the automated tests cover: 109 xUnit tests (timer state machine, authorization,
-timer identity and state guards, middleware injection, release metadata) and 21 jsdom
+What the automated tests cover: 110 xUnit tests (timer state machine, authorization,
+timer identity and state guards, middleware injection, release metadata) and 25 jsdom
 client tests (`tests/client`: the expiry/dialog state machine, the autoloader, the
 config page's auth header and clamp, against stubbed servers). Both run in CI.
 
@@ -12,15 +12,15 @@ at a browser can confirm.
 ## Install the build under test
 
 ```
-unzip sleep-timer-2.2.0.zip -d /tmp/st
+unzip sleep-timer-2.2.1.zip -d /tmp/st
 mkdir -p <config>/plugins/SleepTimer
 cp /tmp/st/Jellyfin.Plugin.SleepTimer.dll <config>/plugins/SleepTimer/
 systemctl restart jellyfin        # or restart the container
 ```
 
-- [ ] Dashboard → Plugins shows **Sleep Timer 2.2.0.0** (not an older version, and not
+- [ ] Dashboard → Plugins shows **Sleep Timer 2.2.1.0** (not an older version, and not
       a second entry — a duplicate means the GUID changed).
-- [ ] Server log contains `Loaded plugin: "Sleep Timer" "2.2.0.0"`.
+- [ ] Server log contains `Loaded plugin: "Sleep Timer" "2.2.1.0"`.
 
 ## 0. Setup
 
@@ -147,4 +147,4 @@ Record the section number and, for that moment:
 
 | Date | Build | Jellyfin | Browser | Result | Notes |
 |------|-------|----------|---------|--------|-------|
-|      | 2.2.0.0 | 12.4.x | Chrome | | |
+|      | 2.2.1.0 | 12.4.x | Chrome | | |

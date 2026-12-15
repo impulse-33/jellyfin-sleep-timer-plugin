@@ -1,7 +1,7 @@
 ---
 name: "Sleep Timer"
 guid: "a3f1c7d2-8e4b-4f6a-9c1d-2b5e8a7f3d60"
-version: "2.2.0.0"
+version: "2.2.1.0"
 targetAbi: "12.4.0.0"
 framework: "net10.0"
 overview: "Sleep timer for Jellyfin playback"
@@ -14,18 +14,17 @@ owner: "Shane"
 artifacts:
   - "Jellyfin.Plugin.SleepTimer.dll"
 changelog: >
-  A timer that survives the binge: when an episode ends and the next one starts,
-  the timer keeps running instead of being dropped, and it is only discarded if
-  playback does not come back. Each device now gets its own timer, so setting one
-  on the phone no longer overwrites the TV's, and a timer an administrator sets
-  on someone's session belongs to that user and can be cancelled from their own
-  player. Extends are capped at 24 hours and the player follows the end time the
-  server reports, so a capped extend no longer drifts. The player no longer
-  leaves a countdown or a dialog behind after a cancel, an extend or a stopped
-  playback, the volume fade is undone when a timer is extended or replaced, and
-  toasts stay visible in fullscreen. The injected loader works behind a reverse
-  proxy base path and with a compression middleware in front of Jellyfin, and a
-  read exactly at the expiry moment no longer reports a stale state.
-  Configuration is clamped server-side (grace period 0-300 s) and the popup
-  countdown is now shown from the configured grace period rather than a fixed
-  minute. Requires Jellyfin 12.4.
+  Fixes the player button and settings page on Jellyfin 12.4: their API calls
+  carried only the legacy token header, which the server no longer accepts, so
+  every action was rejected with 401. Requests now send the authorization header
+  Jellyfin 12 expects. A dialog whose countdown runs out no longer leaves a dead
+  0:00 countdown and "+5m"/"Cancel" controls behind in the panel, and a cancel or
+  extend the server answers with 404 clears the player's state instead of keeping
+  a timer the server has forgotten. A timer extended from another client while
+  this one waits out its expiry window keeps counting down and still shows its
+  dialog. Reloading the page in the last second before a timer ends no longer
+  loses it. Timers carry an id: a dialog or panel left open across a replacement
+  cannot stop, extend or cancel the new timer, and popup answers are only accepted
+  while the dialog is up. The settings page now authenticates against Jellyfin 12
+  and clamps the grace period using a single source for the limit. Plugin disposal,
+  release metadata checks in the tests, and clearer docs round it out.
