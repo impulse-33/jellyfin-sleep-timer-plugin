@@ -199,13 +199,21 @@
     // drop anything a previous timer left on screen, and remember which instances the
     // server answers for. One path for page load, an OSD rebuild, and an expiry read
     // that finds the timer alive again (extended elsewhere, or resumed after a stop).
+    //
+    // Refuses an answer that names a different session: a timer-by-user read falls back
+    // to another device's timer when this device has none, and adopting it would aim
+    // this page's popup answer at the other player. Returns false in that case.
     function adoptServerTimer(data) {
+        if (currentSessionId && data.SessionId && data.SessionId !== currentSessionId) {
+            return false;
+        }
         sleepTimerEnd = endFromServer(data);
-        currentSessionId = data.SessionId || currentSessionId;
+        currentSessionId = currentSessionId || data.SessionId || null;
         currentTimerId = data.TimerId || currentTimerId;
         dismissDialog();
         startCountdown();
         updateOsdCountdown(Math.max(0, Math.ceil((sleepTimerEnd - Date.now()) / 1000)));
+        return true;
     }
 
     // Forgets the timer this page mirrors: interval, OSD text, pending retries, ids.
@@ -784,8 +792,12 @@
                 } else if (data && (data.State === 'Running' || data.State === 'Interrupted') && (data.EndTime || data.RemainingSeconds > 0)) {
                     // The timer is alive: extended on another client while this one
                     // polled, or resumed after a stop report at an episode end. Mirror it
-                    // instead of giving up on a timer the server still intends to fire.
-                    adoptServerTimer(data);
+                    // instead of giving up on a timer the server still intends to fire —
+                    // unless the answer describes another session's timer, in which case
+                    // this device's timer is gone and the countdown stands down.
+                    if (!adoptServerTimer(data)) {
+                        standDownAfterExpiry(token);
+                    }
                 } else if (Date.now() < until) {
                     // Not popup-pending with time left, and not gone: the server has not
                     // moved the timer on yet, or this clock is ahead of it. Interrupted is

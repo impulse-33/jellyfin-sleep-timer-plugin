@@ -690,3 +690,34 @@ test('C8b: quotes in ApiClient values cannot break the authorization header', as
   assert.match(auth, /^MediaBrowser /);
   assert.match(auth, /Device="Living Room TV"/, 'quotes stripped from the quoted-string value');
 });
+
+test('C11: an expiry answer describing another session\'s timer is not adopted', async () => {
+  // This page mirrors the phone's timer on session s1. At expiry the server's
+  // timer-by-user answer falls back to the TV's timer on s2 (the phone's timer is gone).
+  // Adopting it would aim this page's popup answer at the other player.
+  let armed = false;
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) {
+        armed = true;
+        return started(now, 15, 's1');
+      }
+      if (isTimerByUser(call)) {
+        if (!armed) return { status: 404 };
+        return {
+          status: 200,
+          body: { SessionId: 's2', TimerId: 'other', State: 'Running', RemainingSeconds: 840, EndTime: new Date(now + 840 * 1000).toISOString() },
+        };
+      }
+      return { status: 404 };
+    },
+  });
+
+  await client.startTimer(15);
+  assert.equal(client.counts().osdText, '15:00', 'the page is counting down its own timer');
+  await client.advance(15 * MINUTE + 1000);
+
+  assert.equal(client.counts().osdText, '', 'the other session\'s countdown is not adopted');
+  await client.advance(840 * 1000 + 2000);
+  assert.equal(client.counts().popup, 0, 'no dialog for the other session\'s timer');
+});
