@@ -424,7 +424,14 @@ public class SleepTimerServiceTests : IDisposable
         _manager.Tick();
         var oldId = (string)Create(_alice).GetTimer(session.Id).Fields()["TimerId"]!;
 
-        Create(_alice).StartTimer(Start(30, session.Id));
+        // The replacement is PopupPending as well, so only the TimerId tells the two
+        // dialogs apart — a Running replacement would be refused by the state guard anyway.
+        Create(_alice).StartTimer(Start(1, session.Id));
+        SetClockAhead(TimeSpan.FromMinutes(1) + TimeSpan.FromMilliseconds(50));
+        _manager.Tick();
+        var replacement = Create(_alice).GetTimer(session.Id);
+        Assert.Equal("PopupPending", replacement.Fields()["State"]);
+
         var stale = Create(_alice).PopupResponse(new Services.PopupResponseRequest
         {
             SessionId = session.Id,
@@ -434,6 +441,16 @@ public class SleepTimerServiceTests : IDisposable
 
         Assert.Equal(404, stale.Status());
         Assert.Equal(200, Create(_alice).GetTimer(session.Id).Status());
+
+        // The replacement's own id is accepted.
+        var current = Create(_alice).PopupResponse(new Services.PopupResponseRequest
+        {
+            SessionId = session.Id,
+            Action = "continue",
+            TimerId = (string)replacement.Fields()["TimerId"]!
+        });
+        Assert.Equal(200, current.Status());
+        Assert.Equal(404, Create(_alice).GetTimer(session.Id).Status());
     }
 
     [Fact]

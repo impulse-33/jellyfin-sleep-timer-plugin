@@ -541,6 +541,8 @@ public class SleepTimerManager : IDisposable
 
             // Bring an overdue timer to its state first: a deadline that has already
             // passed is a hard stop, whether or not the dialog got an answer in time.
+            // That stop is the server's decision, not an accepted answer — the caller
+            // gets a 404 so "accepted" keeps meaning "while the dialog was pending".
             if (!Advance(timer, now, out var shouldStop))
             {
                 if (shouldStop)
@@ -548,7 +550,7 @@ public class SleepTimerManager : IDisposable
                     toStop = timer;
                 }
 
-                accepted = shouldStop;
+                accepted = false;
             }
             else if (timer.State != SleepTimerState.PopupPending)
             {
@@ -794,11 +796,6 @@ public class SleepTimerManager : IDisposable
     /// </summary>
     private void MonitorAllTimers(object? state)
     {
-        if (_disposed)
-        {
-            return;
-        }
-
         // Timer callbacks are not serialised. Skip a tick rather than queue a
         // backlog behind the state lock; the transitions themselves are serialised
         // by _sync, so an overlapping pass could not double-transition anyway.
@@ -809,6 +806,14 @@ public class SleepTimerManager : IDisposable
 
         try
         {
+            // Test _disposed only after claiming the pass. Dispose sets _disposed and
+            // then waits for _monitorRunning to drop: a callback that wakes just before
+            // Dispose must be visible to that wait, not slip past a check made earlier.
+            if (_disposed)
+            {
+                return;
+            }
+
             Tick();
         }
         finally

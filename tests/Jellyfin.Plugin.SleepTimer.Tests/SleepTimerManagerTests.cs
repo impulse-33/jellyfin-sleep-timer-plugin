@@ -167,22 +167,24 @@ public class SleepTimerManagerTests : IDisposable
     [Fact]
     public void A_popup_response_naming_a_replaced_timer_leaves_the_replacement_alone()
     {
-        var manager = CreateManager(graceSeconds: 30);
+        var manager = CreateManager(graceSeconds: 300);
         var userId = Guid.NewGuid();
         var first = manager.StartTimer("s1", userId, 1)!;
         _clock.Advance(TimeSpan.FromMinutes(1) + JustOver);
-        manager.Tick();
-        manager.StartTimer("s1", userId, 30);
-        var second = manager.GetTimer("s1")!;
+        manager.Tick(); // first timer's dialog is pending
+        var second = manager.StartTimer("s1", userId, 1)!;
+        _clock.Advance(TimeSpan.FromMinutes(1) + JustOver);
+        manager.Tick(); // the replacement is PopupPending too, so only the id can tell them apart
+        Assert.Equal(SleepTimerState.PopupPending, manager.GetTimer("s1")!.State);
         Assert.NotEqual(first.TimerId, second.TimerId);
 
         Assert.False(manager.HandlePopupResponse("s1", "stop", new TimerCaller(userId, false), first.TimerId));
         Assert.False(manager.CancelTimer("s1", new TimerCaller(userId, false), first.TimerId));
         Assert.Null(manager.ExtendTimer("s1", 5, new TimerCaller(userId, false), first.TimerId));
 
-        // With the current id, or no id at all, the same owner can act.
-        Assert.NotNull(manager.ExtendTimer("s1", 5, new TimerCaller(userId, false), second.TimerId));
-        Assert.True(manager.CancelTimer("s1", new TimerCaller(userId, false)));
+        // The current instance accepts the answer.
+        Assert.True(manager.HandlePopupResponse("s1", "continue", new TimerCaller(userId, false), second.TimerId));
+        Assert.Null(manager.GetTimer("s1"));
     }
 
     [Fact]
@@ -225,6 +227,24 @@ public class SleepTimerManagerTests : IDisposable
     }
 
     [Fact]
+    public async Task A_popup_response_after_the_deadline_stops_and_is_not_accepted()
+    {
+        // The hard stop wins once the grace period is over: the answer is not honoured
+        // (404), and playback is stopped exactly once.
+        var manager = CreateManager(graceSeconds: 30);
+        manager.StartTimer("s1", Guid.NewGuid(), 1);
+        _clock.Advance(TimeSpan.FromMinutes(1) + JustOver);
+        manager.Tick(); // PopupPending, deadline in 30 s
+        _clock.Advance(TimeSpan.FromSeconds(31));
+
+        Assert.False(manager.HandlePopupResponse("s1", "continue", Admin));
+        await Task.Delay(50);
+
+        Assert.Equal(PlaystateCommand.Stop, Assert.Single(_fake.Commands).Request.Command);
+        Assert.Null(manager.GetTimer("s1"));
+    }
+
+    [Fact]
     public void Disposed_manager_unsubscribes_and_forgets_its_timers()
     {
         var manager = CreateManager();
@@ -232,16 +252,24 @@ public class SleepTimerManagerTests : IDisposable
         manager.StartTimer(session.Id, Guid.NewGuid(), 30);
 
         manager.Dispose();
-        _fake.RaisePlaybackStopped(session);
 
+        // The timers went with it...
         Assert.Null(manager.GetTimer(session.Id));
+
+        // ...and the session handlers are detached: a stop report after Dispose cannot
+        // reach the manager. Start a fresh timer as a probe (the manager does not refuse
+        // one) and raise the event — a still-attached handler would mark it Interrupted.
+        manager.StartTimer(session.Id, Guid.NewGuid(), 30);
+        _fake.RaisePlaybackStopped(session);
+        Assert.Equal(SleepTimerState.Running, manager.GetTimer(session.Id)!.State);
     }
 
     [Fact]
-    public void The_plugin_can_be_disposed()
+    public void The_plugin_type_implements_IDisposable()
     {
-        // Plugin owns the manager, and the manager owns a 1 s timer and three session
-        // event subscriptions; without IDisposable none of that is ever released.
+        // A compile-time contract check: the plugin class exposes IDisposable so the host
+        // can release the manager. Plugin.Dispose itself is a three-line forwarder; the
+        // manager disposal it calls is covered by the test above.
         Assert.True(typeof(IDisposable).IsAssignableFrom(typeof(Plugin)));
     }
 

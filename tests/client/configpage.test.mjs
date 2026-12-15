@@ -68,6 +68,9 @@ test('C10: the config page clamps the grace period against the input max before 
   await tick();
   await tick();
   const doc = dom.window.document;
+  // Change the input's own max so the assertion proves the clamp reads that attribute
+  // rather than a literal 300 that happens to match the markup.
+  doc.getElementById('popupGracePeriod').max = '120';
   doc.getElementById('popupGracePeriod').value = '999';
   doc.getElementById('saveConfigBtn').click();
   await tick();
@@ -75,6 +78,6 @@ test('C10: the config page clamps the grace period against the input max before 
 
   const post = calls.find((c) => c.method === 'POST');
   assert.ok(post, 'save posted the configuration');
-  assert.equal(post.body.PopupGracePeriodSeconds, 300);
+  assert.equal(post.body.PopupGracePeriodSeconds, 120);
   dom.window.close();
 });

@@ -78,6 +78,7 @@ public class ReleaseMetadataTests
         // script is a copy that drifts the day the constant changes.
         Assert.DoesNotContain($"> {cap}", page);
         Assert.Contains("parseInt(graceInput.max, 10)", page);
+        Assert.Single(Regex.Matches(page, $@"\b{cap}\b"));
 
         var key = Regex.Match(page, "INJECT_KEY = '([^']+)'").Groups[1].Value;
         Assert.NotEqual(string.Empty, key);

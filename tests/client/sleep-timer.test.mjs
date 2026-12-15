@@ -553,9 +553,11 @@ test('C5: timer actions echo the server timer id', async () => {
   // A popup response or cancel names the timer instance it belongs to, so a dialog
   // left open across a replacement cannot stop or cancel the new timer.
   let timerId = 'none';
+  let armed = false;
   const client = createClient({
     server: (call, now) => {
       if (isStart(call)) {
+        armed = true;
         timerId = 't-' + call.body.DurationMinutes;
         return { status: 200, body: { sessionId: 's1', endTime: new Date(now + call.body.DurationMinutes * MINUTE).toISOString(), timerId } };
       }
@@ -569,6 +571,7 @@ test('C5: timer actions echo the server timer id', async () => {
         return { status: 200, body: { message: 'cancelled' } };
       }
       if (isTimerByUser(call)) {
+        if (!armed) return { status: 404 };
         return {
           status: 200,
           body: { SessionId: 's1', TimerId: timerId, State: 'PopupPending', RemainingSeconds: 0, PopupRemainingSeconds: 30, FadeDurationSeconds: 0 },
@@ -720,4 +723,112 @@ test('C11: an expiry answer describing another session\'s timer is not adopted',
   assert.equal(client.counts().osdText, '', 'the other session\'s countdown is not adopted');
   await client.advance(840 * 1000 + 2000);
   assert.equal(client.counts().popup, 0, 'no dialog for the other session\'s timer');
+});
+
+test('C12: a failed expiry read that lands after a cancel cannot open the dialog', async () => {
+  // The expiry GET is in flight; the viewer cancels from the OSD. The read then fails
+  // (network/5xx). The fallback dialog must not open for a timer that is gone — its
+  // buttons would clear whatever timer is current by then.
+  let armed = false;
+  let held = false;
+  let release;
+  const gate = new Promise((resolve) => { release = resolve; });
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) {
+        armed = true;
+        return started(now, call.body.DurationMinutes);
+      }
+      if (call.method === 'DELETE') {
+        return { status: 200, body: { message: 'cancelled' } };
+      }
+      if (isTimerByUser(call)) {
+        if (!armed) return { status: 404 };
+        if (!held) {
+          held = true;
+          return gate;
+        }
+        return { status: 404 };
+      }
+      return { status: 404 };
+    },
+  });
+
+  await client.startTimer(15);
+  await client.advance(15 * MINUTE + 1000); // countdown zero -> expiry GET held open
+  assert.equal(client.counts().popup, 0, 'no dialog until the read answers');
+
+  client.document.querySelector('.sleepTimerClearBtn').click();
+  await client.flush();
+  await client.flush();
+  assert.equal(client.counts().osdText, '', 'the cancel cleared the countdown');
+
+  release({ status: 500 });
+  await client.flush();
+  await client.flush();
+
+  assert.equal(client.counts().popup, 0, 'no fallback dialog for a cancelled timer');
+  assert.equal(client.counts().osdText, '', 'and no countdown comes back');
+});
+
+test('C13: a pending dialog the server reports for another session is not shown here', async () => {
+  // At expiry the timer-by-user read falls back to the TV's pending timer on s2 (the
+  // phone's timer on s1 is gone). Showing that dialog here would put this page's
+  // actions against a session/timer pair it does not own.
+  let armed = false;
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) {
+        armed = true;
+        return started(now, 15, 's1');
+      }
+      if (isTimerByUser(call)) {
+        if (!armed) return { status: 404 };
+        return {
+          status: 200,
+          body: { SessionId: 's2', TimerId: 'other', State: 'PopupPending', RemainingSeconds: 0, PopupRemainingSeconds: 30, FadeDurationSeconds: 0 },
+        };
+      }
+      return { status: 404 };
+    },
+  });
+
+  await client.startTimer(15);
+  assert.equal(client.counts().osdText, '15:00', 'the page is counting down its own timer');
+  await client.advance(15 * MINUTE + 1000);
+
+  assert.equal(client.counts().popup, 0, 'no dialog for the other session');
+  assert.equal(client.counts().osdText, '', 'this page stands down instead');
+});
+
+test('C14: an OSD rebuild whose resync only finds another session\'s timer clears this page', async () => {
+  // The page mirrors its own timer on s1. The player rebuilds the OSD; the re-injected
+  // button re-syncs, and the server now answers with the TV's timer on s2 (ours is
+  // gone). The stale countdown and ids must be cleared, not kept while logging a sync.
+  let phase = 'own';
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) return started(now, 15, 's1');
+      if (isTimerByUser(call)) {
+        const session = phase === 'own' ? 's1' : 's2';
+        const id = phase === 'own' ? 'mine' : 'other';
+        return {
+          status: 200,
+          body: { SessionId: session, TimerId: id, State: 'Running', RemainingSeconds: 900, EndTime: new Date(now + 15 * MINUTE).toISOString() },
+        };
+      }
+      return { status: 404 };
+    },
+  });
+
+  await client.startTimer(15);
+  assert.equal(client.counts().osdText, '15:00');
+  phase = 'other';
+
+  client.document.querySelector('.btnSleepTimer').remove();
+  client.document.querySelector('.osdButtons').appendChild(client.document.createElement('div'));
+  await client.advance(200);
+
+  assert.equal(client.counts().osdText, '', 'the stale countdown is cleared');
+  assert.equal(client.document.querySelectorAll('#sleepTimerPopup').length, 0);
 });

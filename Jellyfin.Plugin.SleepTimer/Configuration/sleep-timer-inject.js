@@ -253,14 +253,33 @@
                 // is reported in whole seconds rounded up, so a timer with time left is
                 // never answered at zero; EndTime is still the authority.
                 if (data && (data.State === 'Running' || data.State === 'Interrupted') && (data.EndTime || data.RemainingSeconds > 0)) {
-                    adoptServerTimer(data);
-                    console.log('[SleepTimer] Synced from server: ' + data.RemainingSeconds + 's remaining, session ' + data.SessionId);
+                    if (adoptServerTimer(data)) {
+                        console.log('[SleepTimer] Synced from server: ' + data.RemainingSeconds + 's remaining, session ' + data.SessionId);
+                    } else {
+                        // The answer is about another session's timer: this page's timer is
+                        // gone (and was replaced by nothing it can show). Drop the stale
+                        // countdown instead of leaving it up while logging a sync.
+                        clearTimerState();
+                    }
                 } else if (data && data.State === 'PopupPending' && data.PopupRemainingSeconds > 0) {
-                    // Timer expired while the page was loading — show the popup
+                    // Timer expired while the page was loading — show the popup. A pending
+                    // timer the server reports for a different session is another device's
+                    // dialog, not this page's: drop this page's stale state and leave it be.
+                    if (currentSessionId && data.SessionId && data.SessionId !== currentSessionId) {
+                        clearTimerState();
+                        return;
+                    }
                     sleepTimerEnd = endFromServer(data);
                     currentSessionId = data.SessionId;
                     currentTimerId = data.TimerId || currentTimerId;
                     popupShown = true;
+                    // The countdown interval from an OSD rebuild belongs to the timer the
+                    // server has now moved to the dialog; it would keep ticking under it.
+                    if (sleepTimerInterval) {
+                        clearInterval(sleepTimerInterval);
+                        sleepTimerInterval = null;
+                    }
+                    updateOsdCountdown(0);
                     showStillWatchingPopup(data.PopupRemainingSeconds);
                     console.log('[SleepTimer] Synced from server: popup pending, ' + data.PopupRemainingSeconds + 's grace remaining');
                 }
@@ -781,7 +800,13 @@
                 if (data && data.State === 'PopupPending' && data.PopupRemainingSeconds > 0) {
                     // Keep the session this countdown belongs to. With two devices armed
                     // for one user, adopting whatever TimerByUser answers with would aim
-                    // the popup's stop response at the other one.
+                    // the popup's stop response at the other one. A pending dialog for
+                    // another session is that device's dialog, not this page's: stand
+                    // down here instead of showing it.
+                    if (currentSessionId && data.SessionId && data.SessionId !== currentSessionId) {
+                        standDownAfterExpiry(token);
+                        return;
+                    }
                     if (!currentSessionId) currentSessionId = data.SessionId || null;
                     currentTimerId = data.TimerId || currentTimerId;
                     showStillWatchingPopup(data.PopupRemainingSeconds, data.FadeDurationSeconds);
@@ -817,6 +842,12 @@
                 }
             })
             .catch(function(e) {
+                // The dialog this read was for has been dismissed while the request was in
+                // flight (the viewer cancelled, extended or started a new timer): a failure
+                // that lands now must not open the fallback dialog or tear down the new
+                // countdown.
+                if (generation !== dialogGeneration) return;
+
                 if (e && e.status === 404) {
                     // 404 means the server has no timer for this user: cancelled from
                     // another device, expired with the popup disabled, dropped after an
