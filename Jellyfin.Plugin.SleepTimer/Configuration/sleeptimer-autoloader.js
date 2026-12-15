@@ -25,6 +25,12 @@
     var self = document.currentScript;
     if (self && self.src && self.src.indexOf('ConfigurationPage') !== -1) {
         base = self.src.split('?')[0];
+    } else if (window.location && window.location.pathname) {
+        // currentScript is unavailable (the tag was moved or the script was evaluated):
+        // keep the base path the page was served under, the way the config page does.
+        var here = window.location.pathname;
+        var idx = here.indexOf('/web/');
+        if (idx >= 0) base = here.substring(0, idx) + '/web/ConfigurationPage';
     }
 
     s.src = base + '?name=sleep-timer-inject.js';

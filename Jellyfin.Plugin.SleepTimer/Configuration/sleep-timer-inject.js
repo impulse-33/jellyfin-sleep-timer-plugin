@@ -34,20 +34,22 @@
     var Z_PANEL = 9999;          // below the popup: when both are open, the popup wins
     var Z_POPUP = 10000;         // above the panel
     var Z_TOAST = 10001;         // above everything: a notice must stay readable
-    var DEFAULT_GRACE_MS = 60000; // used only when the server's grace period is unknown
+    var FALLBACK_GRACE_SECONDS = 60; // dialog length used only when the server cannot be read
     var EXPIRY_RETRY_MS = 500;      // fast poll while the server's state catches up with expiry
     var EXPIRY_RETRY_SLOW_MS = 1000;// later hops: an episode change can take several seconds
     var EXPIRY_WAIT_MS = 20000;     // longer than the server's 15 s resume grace, plus a tick
-    var expiryRetryTimer = null;    // pending retry from promptExpiry; cleared by cancel and cleanup
+    var RESTORE_WINDOW_MS = 30000;  // how long a volume restore retries while the player re-renders
 
     // Clean up any previous instance (re-injection safety)
     if (window.__sleepTimerCleanup) { window.__sleepTimerCleanup(); }
 
     var sleepTimerInterval = null;       // setInterval handle for the local countdown
+    var expiryRetryTimer = null;         // pending retry from promptExpiry; cleared by cancel and cleanup
+    var restoreRetryTimer = null;        // pending restore retry while the player has no media element
     var sleepTimerEnd = null;             // epoch ms, synced from server EndTime
     var currentSessionId = null;          // session ID from server
+    var currentTimerId = null;            // server TimerId of the timer this page mirrors
     var popupShown = false;               // true while the popup is visible
-    var popupTimeoutMs = DEFAULT_GRACE_MS; // fallback grace period if server value unavailable
     var syncedFromServer = false;         // guard so syncFromServer runs once
     var mutationObserver = null;          // MutationObserver for OSD detection
     var fadeInterval = null;              // backstop interval handle for the volume fade
@@ -61,17 +63,24 @@
     var fadeMedia = null;                 // media element the fade is bound to
     var fadeTimeUpdateHandler = null;     // timeupdate listener (cleared on restore)
     var fadeVerifyLogged = false;         // one-shot log if volume gets reverted
+    var restoreDeadlineMs = 0;            // wall-clock end of the restore retry window
 
     // ------------------------------------------------------------------
     // API helpers — thin wrappers around fetch with auth headers
     // ------------------------------------------------------------------
 
+    // Resolves Jellyfin's API client, whichever global currently carries it.
+    function getApi() {
+        if (window.ApiClient) return window.ApiClient;
+        if (window.Connections && window.Connections.currentApiClient) {
+            return window.Connections.currentApiClient();
+        }
+        return null;
+    }
+
     // Resolves the Jellyfin server address from ApiClient or location fallback
     function getApiBase() {
-        var api = window.ApiClient;
-        if (!api && window.Connections && window.Connections.currentApiClient) {
-            api = window.Connections.currentApiClient();
-        }
+        var api = getApi();
         if (api && api.serverAddress) {
             return api.serverAddress().replace(/\/+$/, '');
         }
@@ -80,10 +89,7 @@
 
     // Extracts the auth token from ApiClient
     function getAuthToken() {
-        var api = window.ApiClient;
-        if (!api && window.Connections && window.Connections.currentApiClient) {
-            api = window.Connections.currentApiClient();
-        }
+        var api = getApi();
         if (api && api.accessToken) return api.accessToken();
         return '';
     }
@@ -98,10 +104,7 @@
 
     // Gets the current Jellyfin user ID from ApiClient
     function getCurrentUserId() {
-        var api = window.ApiClient;
-        if (!api && window.Connections && window.Connections.currentApiClient) {
-            api = window.Connections.currentApiClient();
-        }
+        var api = getApi();
         if (api && api.getCurrentUserId) return api.getCurrentUserId();
         return null;
     }
@@ -151,6 +154,48 @@
     // Server sync — resume countdown after page refresh
     // ------------------------------------------------------------------
 
+    // When the server reports the timer's end instant, that is the clock to count
+    // against; RemainingSeconds is only a fallback for an answer without EndTime.
+    function endFromServer(data) {
+        if (data && data.EndTime) {
+            var ms = new Date(data.EndTime).getTime();
+            if (!isNaN(ms)) return ms;
+        }
+        return Date.now() + Math.max(0, (data && data.RemainingSeconds) || 0) * 1000;
+    }
+
+    // Adopts a running/interrupted timer the server reports: count down to its end,
+    // drop anything a previous timer left on screen, and remember which instances the
+    // server answers for. One path for page load, an OSD rebuild, and an expiry read
+    // that finds the timer alive again (extended elsewhere, or resumed after a stop).
+    function adoptServerTimer(data) {
+        sleepTimerEnd = endFromServer(data);
+        currentSessionId = data.SessionId || currentSessionId;
+        currentTimerId = data.TimerId || currentTimerId;
+        dismissDialog();
+        startCountdown();
+        updateOsdCountdown(Math.max(0, Math.ceil((sleepTimerEnd - Date.now()) / 1000)));
+    }
+
+    // Forgets the timer this page mirrors: interval, OSD text, pending retries, ids.
+    // Used wherever the server no longer has the timer — the dialog's countdown ran
+    // out, a cancel succeeded (or answered 404), an expiry poll stood down, a cleanup.
+    function clearTimerState() {
+        sleepTimerEnd = null;
+        currentSessionId = null;
+        currentTimerId = null;
+        popupShown = false;
+        if (sleepTimerInterval) {
+            clearInterval(sleepTimerInterval);
+            sleepTimerInterval = null;
+        }
+        if (expiryRetryTimer) {
+            clearTimeout(expiryRetryTimer);
+            expiryRetryTimer = null;
+        }
+        updateOsdCountdown(0);
+    }
+
     // Sync with the server on load. If a timer is already running (e.g. after
     // page refresh), resume the countdown from the server's EndTime. If the
     // timer already expired and the popup is pending, show it immediately.
@@ -165,22 +210,17 @@
             .then(function(data) {
                 // Interrupted means playback stopped on this session a moment ago and
                 // the timer is still armed, waiting for playback to resume. Mirror it
-                // like a running timer so the countdown stays on screen.
-                if (data && (data.State === 'Running' || data.State === 'Interrupted') && data.RemainingSeconds > 0) {
-                    // Server has an active timer — sync to it
-                    sleepTimerEnd = new Date(data.EndTime).getTime();
-                    currentSessionId = data.SessionId;
-
-                    // A dialog and a fade on this device belong to a timer the server no
-                    // longer reports as pending (an OSD rebuild after an extend from
-                    // another device): dismiss them instead of letting the ramp run on.
-                    dismissDialog();
-                    startCountdown();
+                // like a running timer so the countdown stays on screen. RemainingSeconds
+                // is reported in whole seconds rounded up, so a timer with time left is
+                // never answered at zero; EndTime is still the authority.
+                if (data && (data.State === 'Running' || data.State === 'Interrupted') && (data.EndTime || data.RemainingSeconds > 0)) {
+                    adoptServerTimer(data);
                     console.log('[SleepTimer] Synced from server: ' + data.RemainingSeconds + 's remaining, session ' + data.SessionId);
                 } else if (data && data.State === 'PopupPending' && data.PopupRemainingSeconds > 0) {
                     // Timer expired while the page was loading — show the popup
-                    sleepTimerEnd = new Date(data.EndTime).getTime();
+                    sleepTimerEnd = endFromServer(data);
                     currentSessionId = data.SessionId;
+                    currentTimerId = data.TimerId || currentTimerId;
                     popupShown = true;
                     showStillWatchingPopup(data.PopupRemainingSeconds);
                     console.log('[SleepTimer] Synced from server: popup pending, ' + data.PopupRemainingSeconds + 's grace remaining');
@@ -405,7 +445,7 @@
         panel.innerHTML = [
             '<div style="font-size:1.2rem;font-weight:600;margin-bottom:16px;color:#fff;display:flex;justify-content:space-between;align-items:center">',
                 '<span>Sleep Timer</span>',
-                activeTimer >= 0 && sleepTimerEnd
+                sleepTimerEnd
                     ? '<span id="sleepTimerCountdown" style="font-size:1rem;color:#0084ff">' + formatTime(activeTimer) + '</span>'
                     : '',
             '</div>',
@@ -445,7 +485,6 @@
             presetBtns[i].addEventListener('click', function(e) {
                 e.stopPropagation();
                 cancelAutoClose();
-                if (autoCloseTimer) clearTimeout(autoCloseTimer);
                 startDurationTimer(parseInt(this.dataset.mins, 10));
                 panel.remove();
             });
@@ -515,6 +554,7 @@
         })
         .then(function(data) {
             if (data && data.sessionId) currentSessionId = data.sessionId;
+            if (data && data.timerId) currentTimerId = data.timerId;
             sleepTimerEnd = data && data.endTime
                 ? new Date(data.endTime).getTime()
                 : Date.now() + minutes * 60 * 1000;
@@ -547,6 +587,7 @@
         apiPost('/SleepTimer/Extend', {
             UserId: userId,
             SessionId: currentSessionId || undefined,
+            TimerId: currentTimerId || undefined,
             AdditionalMinutes: minutes
         })
         .then(function(data) {
@@ -561,6 +602,8 @@
 
             if (!sleepTimerEnd) {
                 notify('Sleep timer extended');
+                syncedFromServer = false;
+                syncFromServer();
                 return;
             }
 
@@ -581,38 +624,53 @@
         })
         .catch(function(e) {
             console.error('[SleepTimer] Extend failed:', e);
+            if (e && e.status === 404) {
+                // The server no longer has this timer (dropped, stopped, superseded or a
+                // restart): stop advertising a dead timer and ask what it has instead.
+                dismissDialog();
+                clearTimerState();
+                syncedFromServer = false;
+                syncFromServer();
+                notify('Sleep timer no longer exists');
+                return;
+            }
             notify('Failed to extend sleep timer');
         });
     }
 
     // Cancels the running timer via the server API. Resolves to true when the server
-    // actually cancelled it, so callers can avoid reporting success on a failure.
+    // confirmed there is no timer left for this session — by cancelling it or by
+    // answering 404 — so callers can avoid reporting success on a real failure.
     function cancelTimer() {
         if (!currentSessionId) {
             console.warn('[SleepTimer] No session ID for cancel');
             return Promise.resolve(false);
         }
 
-        return apiDelete('/SleepTimer/Cancel/' + currentSessionId)
+        var url = '/SleepTimer/Cancel/' + encodeURIComponent(currentSessionId);
+        if (currentTimerId) url += '?TimerId=' + encodeURIComponent(currentTimerId);
+
+        return apiDelete(url)
         .then(function() {
             // The dialog, its countdown and any fade all belong to the timer that just
             // went away; leaving them up left a cancelled timer still saying "your sleep
             // timer has ended".
             dismissDialog();
-            sleepTimerEnd = null;
-            if (sleepTimerInterval) {
-                clearInterval(sleepTimerInterval);
-                sleepTimerInterval = null;
-            }
-            if (expiryRetryTimer) {
-                clearTimeout(expiryRetryTimer);
-                expiryRetryTimer = null;
-            }
-            updateOsdCountdown(0);
-            currentSessionId = null;
+            clearTimerState();
             return true;
         })
         .catch(function(e) {
+            if (e && e.status === 404) {
+                // Nothing to cancel: the server already dropped it (expired with the popup
+                // off, interrupted grace elapsed, server restart). Clear the countdown and
+                // ask what the server has for this user instead of leaving a dead timer up.
+                console.warn('[SleepTimer] Cancel: server has no timer for this session; clearing locally');
+                dismissDialog();
+                clearTimerState();
+                syncedFromServer = false;
+                syncFromServer();
+                return true;
+            }
             console.error('[SleepTimer] Cancel failed:', e);
             return false;
         });
@@ -658,7 +716,7 @@
     // also puts the timer through "Interrupted" for as long as the server's resume
     // grace, so the wait is sized for that rather than for a single tick.
     // `token` pins the call to the countdown it started for; `until` bounds the wait.
-    // Falls back to popupTimeoutMs when the server cannot be reached.
+    // Falls back to FALLBACK_GRACE_SECONDS when the server cannot be reached.
     function promptExpiry(token, until, slow) {
         token = (token === undefined) ? sleepTimerEnd : token;
         until = until || Date.now() + EXPIRY_WAIT_MS;
@@ -671,7 +729,7 @@
 
         var userId = getCurrentUserId();
         if (!userId) {
-            showStillWatchingPopup(Math.round(popupTimeoutMs / 1000), null);
+            showStillWatchingPopup(FALLBACK_GRACE_SECONDS, null);
             return;
         }
 
@@ -686,11 +744,17 @@
                     // for one user, adopting whatever TimerByUser answers with would aim
                     // the popup's stop response at the other one.
                     if (!currentSessionId) currentSessionId = data.SessionId || null;
+                    currentTimerId = data.TimerId || currentTimerId;
                     showStillWatchingPopup(data.PopupRemainingSeconds, data.FadeDurationSeconds);
                 } else if (data && data.State === 'PopupPending') {
                     // Grace already nearly over: the server's hard stop is imminent, so
                     // there is nothing left to ask and no countdown worth keeping.
                     standDownAfterExpiry(token);
+                } else if (data && (data.State === 'Running' || data.State === 'Interrupted') && (data.EndTime || data.RemainingSeconds > 0)) {
+                    // The timer is alive: extended on another client while this one
+                    // polled, or resumed after a stop report at an episode end. Mirror it
+                    // instead of giving up on a timer the server still intends to fire.
+                    adoptServerTimer(data);
                 } else if (Date.now() < until) {
                     // Not popup-pending with time left, and not gone: the server has not
                     // moved the timer on yet, or this clock is ahead of it. Interrupted is
@@ -702,8 +766,8 @@
                         promptExpiry(token, until, true);
                     }, slow ? EXPIRY_RETRY_SLOW_MS : EXPIRY_RETRY_MS);
                 } else {
-                    // Waited out the whole window: the server insists there is no expired
-                    // timer for this user. Stop driving the countdown from here — leaving
+                    // Waited out the whole window and the server reports no live timer for
+                    // this user. Stop driving the countdown from here — leaving
                     // sleepTimerEnd set left the OSD stuck with no interval and no dialog
                     // until the player was rebuilt.
                     standDownAfterExpiry(token);
@@ -723,11 +787,11 @@
                 // Genuine failure (network, timeout, 5xx): the local countdown is the
                 // only information left, so use it.
                 console.error('[SleepTimer] Could not read grace period, using fallback:', e);
-                showStillWatchingPopup(Math.round(popupTimeoutMs / 1000), null);
+                showStillWatchingPopup(FALLBACK_GRACE_SECONDS, null);
             });
     }
 
-    // Tears a countdown down without showing a dialog: the server has no expired timer
+    // Tears a countdown down without showing a dialog: the server has no live timer
     // for this device, so there is nothing for the viewer to answer. Only the countdown
     // the caller was watching is torn down — if a new timer was started, or the timer
     // was extended, while the request was in flight, the server is asked again instead
@@ -740,13 +804,7 @@
             return;
         }
 
-        popupShown = false;
-        sleepTimerEnd = null;
-        if (sleepTimerInterval) {
-            clearInterval(sleepTimerInterval);
-            sleepTimerInterval = null;
-        }
-        updateOsdCountdown(0);
+        clearTimerState();
     }
 
     // ------------------------------------------------------------------
@@ -835,21 +893,17 @@
             startVolumeFade(fadeSeconds);
         }
 
-        // Removes the dialog and stops its countdown. The caller decides whether the
-        // timer itself should end; this only tears down the UI.
-        function closePopup() {
-            closePopupUi();
-        }
-
         // Tells the server what the viewer chose. UserId is sent for older servers
         // that auto-detected the session by user; the current server ignores it and
-        // uses the authenticated caller instead.
+        // uses the authenticated caller instead. TimerId names the timer this dialog
+        // belongs to, so a dialog left open across a replacement cannot act on the new one.
         function reportResponse(action) {
             var userId = getCurrentUserId();
             if (!userId) return;
             apiPost('/SleepTimer/PopupResponse', {
                 UserId: userId,
                 SessionId: currentSessionId || undefined,
+                TimerId: currentTimerId || undefined,
                 Action: action
             }).catch(function(e) {
                 console.error('[SleepTimer] Popup response failed:', e);
@@ -859,22 +913,16 @@
         document.getElementById('stContinueBtn').addEventListener('click', function() {
             reportResponse('continue');
             restoreVolume();
-            sleepTimerEnd = null;
-            popupShown = false;
-            currentSessionId = null;
-            updateOsdCountdown(0);
-            closePopup();
+            clearTimerState();
+            closePopupUi();
         });
 
         document.getElementById('stStopBtn').addEventListener('click', function() {
             // Restore first so the next session is not left muted.
             restoreVolume();
             reportResponse('stop');
-            sleepTimerEnd = null;
-            popupShown = false;
-            currentSessionId = null;
-            updateOsdCountdown(0);
-            closePopup();
+            clearTimerState();
+            closePopupUi();
         });
 
         // Escape key dismisses without stopping (accidental press protection)
@@ -883,11 +931,8 @@
                 e.preventDefault();
                 reportResponse('continue');
                 restoreVolume();
-                sleepTimerEnd = null;
-                popupShown = false;
-                currentSessionId = null;
-                updateOsdCountdown(0);
-                closePopup();
+                clearTimerState();
+                closePopupUi();
             }
         });
         popup.tabIndex = -1;
@@ -899,12 +944,12 @@
             var cdEl = document.getElementById('stPopupCountdown');
             if (cdEl) cdEl.textContent = remaining;
             if (remaining <= 0) {
-                // Timer ran out. Restore volume before the server hard-stops
-                // so the next session is not left muted.
+                // The dialog ran out: the server hard-stops, and the timer is over — drop
+                // the local mirror too, or the panel keeps offering controls for a timer
+                // that no longer exists. No response is sent; the server stops itself.
                 restoreVolume();
-                closePopup();
-                // Server will hard-stop as fallback — no need to send another
-                // response; the server's monitor loop handles this.
+                closePopupUi();
+                clearTimerState();
             }
         }, TICK_MS);
     }
@@ -953,6 +998,7 @@
             originalVolume = typeof media.volume === 'number' ? media.volume : 1;
             fadeRestored = false;
         }
+        restoreDeadlineMs = Date.now() + RESTORE_WINDOW_MS;
 
         // Reset any in-flight fade before starting a new one.
         stopFadeEngine();
@@ -1034,24 +1080,42 @@
     }
 
     // Restores the volume captured when the fade started. Safe to call
-    // multiple times — only the first call does any work.
+    // multiple times — only the first successful call does any work. If the player
+    // happens to be between media elements right now (a re-render, a route change),
+    // the value is kept and the restore is retried for a short window instead of
+    // being dropped: the next session would otherwise start at whatever the fade
+    // left on the new element.
     function restoreVolume() {
         stopFadeEngine();
 
+        if (restoreRetryTimer) {
+            clearTimeout(restoreRetryTimer);
+            restoreRetryTimer = null;
+        }
         if (originalVolume === null || fadeRestored) return;
 
         var media = getMediaElement();
-        if (media) {
-            try {
-                media.volume = originalVolume;
-            } catch (e) {
-                console.error('[SleepTimer] Volume restore error:', e);
+        if (!media) {
+            if (Date.now() < restoreDeadlineMs) {
+                restoreRetryTimer = setTimeout(restoreVolume, TICK_MS);
+            } else {
+                originalVolume = null;
+                fadeRestored = true;
+                fadeVerifyLogged = false;
             }
+            return;
+        }
+
+        try {
+            media.volume = originalVolume;
+        } catch (e) {
+            console.error('[SleepTimer] Volume restore error:', e);
         }
 
         fadeRestored = true;
         originalVolume = null;
         fadeVerifyLogged = false;
+        restoreDeadlineMs = 0;
     }
 
     // ------------------------------------------------------------------
@@ -1127,6 +1191,11 @@
         // Put the volume back before tearing anything down, otherwise a
         // mid-fade cleanup would leave the player muted.
         try { restoreVolume(); } catch (e) { /* best effort */ }
+        if (restoreRetryTimer) {
+            clearTimeout(restoreRetryTimer);
+            restoreRetryTimer = null;
+        }
+        restoreDeadlineMs = 0;
 
         if (sleepTimerInterval) {
             clearInterval(sleepTimerInterval);

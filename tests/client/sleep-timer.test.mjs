@@ -419,3 +419,228 @@ test('a timer started while the expiry request is in flight survives', async () 
   await client.advance(30 * MINUTE);
   assert.equal(client.counts().popup, 1, 'the new timer still reaches its own popup');
 });
+
+test('C1: a dialog that times out leaves no dead timer behind', async () => {
+  // The dialog countdown reaching zero is not a viewer decision: the server
+  // hard-stops. The client used to keep sleepTimerEnd/currentSessionId, so the panel
+  // afterwards offered +5m/Cancel for a timer the server had already stopped.
+  let running = false;
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) {
+        running = true;
+        return started(now, call.body.DurationMinutes);
+      }
+      if (isTimerByUser(call)) {
+        if (!running) return { status: 404 };
+        return {
+          status: 200,
+          body: { SessionId: 's1', State: 'PopupPending', RemainingSeconds: 0, PopupRemainingSeconds: 30, FadeDurationSeconds: 0 },
+        };
+      }
+      return { status: 404 };
+    },
+  });
+
+  await client.startTimer(15);
+  await client.advance(15 * MINUTE + 1000);
+  assert.equal(client.counts().popup, 1, 'dialog is up');
+
+  running = false; // the server hard-stopped at the deadline
+  await client.advance(31 * 1000);
+  assert.equal(client.counts().popup, 0, 'dialog closed itself');
+
+  client.document.querySelector('.btnSleepTimer').click();
+  await client.flush();
+  assert.equal(client.document.getElementById('sleepTimerCountdown'), null, 'no stale 0:00 header');
+  const active = client.document.getElementById('stActiveControls');
+  assert.equal(active.style.display, 'none', 'no extend/cancel controls for a dead timer');
+});
+
+test('C2: a cancel the server answers 404 clears the local countdown', async () => {
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) return started(now, call.body.DurationMinutes);
+      if (call.method === 'DELETE') return { status: 404 };
+      if (isTimerByUser(call)) return { status: 404 };
+      return { status: 404 };
+    },
+  });
+
+  await client.startTimer(15);
+  assert.equal(client.counts().osdText, '15:00');
+
+  client.document.querySelector('.sleepTimerClearBtn').click();
+  await client.flush();
+  await client.flush();
+
+  assert.equal(client.counts().osdText, '', 'countdown cleared when the server has no timer');
+  client.document.querySelector('.btnSleepTimer').click();
+  await client.flush();
+  assert.equal(client.document.getElementById('sleepTimerCountdown'), null, 'panel shows no dead timer');
+});
+
+test('C3: a timer extended elsewhere while this client polls is adopted, not dropped', async () => {
+  // The countdown hits zero while another client extends the same session's timer.
+  // The server keeps answering Running with a future EndTime; giving up after the
+  // poll window left the countdown gone and the hard stop came with no dialog.
+  let startedAt = null;
+  let pollTime = null;
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) {
+        startedAt = now;
+        return started(now, call.body.DurationMinutes);
+      }
+      if (isTimerByUser(call)) {
+        if (startedAt === null) return { status: 404 };
+        if (pollTime === null) pollTime = now;
+        const end = pollTime + 15 * MINUTE;
+        if (now >= end) {
+          return {
+            status: 200,
+            body: { SessionId: 's1', State: 'PopupPending', RemainingSeconds: 0, PopupRemainingSeconds: 30, FadeDurationSeconds: 0 },
+          };
+        }
+        return {
+          status: 200,
+          body: { SessionId: 's1', State: 'Running', RemainingSeconds: Math.round((end - now) / 1000), EndTime: new Date(end).toISOString() },
+        };
+      }
+      return { status: 404 };
+    },
+  });
+
+  await client.startTimer(15);
+  await client.advance(15 * MINUTE + 1000);
+  await client.advance(3000);
+
+  assert.notEqual(client.counts().osdText, '', 'the countdown follows the extended end time');
+  assert.equal(client.counts().popup, 0, 'no dialog while the extended timer runs');
+
+  await client.advance(15 * MINUTE);
+  assert.equal(client.counts().popup, 1, 'the dialog appears at the real new end');
+});
+
+test('C4: a Running timer with RemainingSeconds 0 is still adopted on load', async () => {
+  // The server reports whole seconds truncated, so a timer 0.4 s from its end arrives
+  // as Running + 0. The client used to ignore it: no countdown, no dialog at expiry.
+  const end = Date.parse('2026-12-14T22:00:00Z') + 400;
+  const client = createClient({
+    server: (call, now) => {
+      if (isTimerByUser(call)) {
+        if (now >= end) {
+          return {
+            status: 200,
+            body: { SessionId: 's1', State: 'PopupPending', RemainingSeconds: 0, PopupRemainingSeconds: 30, FadeDurationSeconds: 0 },
+          };
+        }
+        return {
+          status: 200,
+          body: { SessionId: 's1', State: 'Running', RemainingSeconds: 0, EndTime: new Date(end).toISOString(), TimerId: 't1' },
+        };
+      }
+      return { status: 404 };
+    },
+  });
+
+  await client.flush();
+  await client.advance(1500);
+  assert.equal(client.counts().popup, 1, 'the timer that was about to expire still reaches its dialog');
+});
+
+test('C5: timer actions echo the server timer id', async () => {
+  // A popup response or cancel names the timer instance it belongs to, so a dialog
+  // left open across a replacement cannot stop or cancel the new timer.
+  let timerId = 'none';
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) {
+        timerId = 't-' + call.body.DurationMinutes;
+        return { status: 200, body: { sessionId: 's1', endTime: new Date(now + call.body.DurationMinutes * MINUTE).toISOString(), timerId } };
+      }
+      if (call.method === 'POST' && call.path === '/SleepTimer/Extend') {
+        return { status: 200, body: { message: 'extended', endTime: new Date(now + 30 * MINUTE).toISOString() } };
+      }
+      if (call.method === 'POST' && call.path === '/SleepTimer/PopupResponse') {
+        return { status: 200, body: { message: 'ok' } };
+      }
+      if (call.method === 'DELETE') {
+        return { status: 200, body: { message: 'cancelled' } };
+      }
+      if (isTimerByUser(call)) {
+        return {
+          status: 200,
+          body: { SessionId: 's1', TimerId: timerId, State: 'PopupPending', RemainingSeconds: 0, PopupRemainingSeconds: 30, FadeDurationSeconds: 0 },
+        };
+      }
+      return { status: 404 };
+    },
+  });
+
+  await client.startTimer(15);
+  client.document.querySelector('.btnSleepTimer').click();
+  await client.flush();
+  client.document.getElementById('stAdd15').click();
+  await client.flush();
+  await client.flush();
+
+  const ext = client.calls.find((c) => c.method === 'POST' && c.path === '/SleepTimer/Extend');
+  assert.equal(ext.body.TimerId, 't-15', 'extend carries the timer id');
+
+  await client.advance(30 * MINUTE + 1000);
+  assert.equal(client.counts().popup, 1, 'dialog is up');
+  client.document.getElementById('stStopBtn').click();
+  await client.flush();
+  await client.flush();
+
+  const resp = client.calls.find((c) => c.path === '/SleepTimer/PopupResponse');
+  assert.equal(resp.body.TimerId, 't-15', 'popup response carries the timer id');
+
+  await client.startTimer(30);
+  client.document.querySelector('.sleepTimerClearBtn').click();
+  await client.flush();
+  await client.flush();
+
+  const del = client.calls.find((c) => c.method === 'DELETE');
+  assert.match(del.path, /TimerId=t-30/, 'cancel names the timer it cancels');
+});
+
+test('C6: a volume restore survives the player being re-rendered at that moment', async () => {
+  let running = false;
+  const client = createClient({
+    server: (call, now) => {
+      if (isStart(call)) {
+        running = true;
+        return started(now, call.body.DurationMinutes);
+      }
+      if (call.path === '/SleepTimer/PopupResponse') return { status: 200, body: { message: 'ok' } };
+      if (isTimerByUser(call)) {
+        if (!running) return { status: 404 };
+        return {
+          status: 200,
+          body: { SessionId: 's1', State: 'PopupPending', RemainingSeconds: 0, PopupRemainingSeconds: 60, FadeDurationSeconds: 50 },
+        };
+      }
+      return { status: 404 };
+    },
+  });
+
+  const oldVideo = client.document.querySelector('video');
+  oldVideo.volume = 0.4;
+  await client.startTimer(15);
+  await client.advance(15 * MINUTE + 1000);
+  await client.advance(20 * 1000);
+  assert.ok(client.counts().volume < 0.4, `fade is running (saw ${client.counts().volume})`);
+
+  oldVideo.remove();
+  client.document.getElementById('stContinueBtn').click();
+  await client.flush();
+  assert.equal(client.document.querySelectorAll('#sleepTimerPopup').length, 0, 'dialog closed');
+
+  const newVideo = client.document.createElement('video');
+  newVideo.className = 'htmlvideoplayer';
+  client.document.body.appendChild(newVideo);
+  await client.advance(3000);
+  assert.equal(newVideo.volume, 0.4, 'the original volume is restored onto the new element');
+});
