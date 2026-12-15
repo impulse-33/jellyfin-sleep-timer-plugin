@@ -9,6 +9,13 @@ namespace Jellyfin.Plugin.SleepTimer;
 public class SleepTimer
 {
     /// <summary>
+    /// Identity of this timer instance, generated when it is started and echoed by
+    /// clients. A popup response, extend or cancel that names a different id belongs
+    /// to a timer that has since been replaced and must not touch the replacement.
+    /// </summary>
+    public string TimerId { get; set; } = string.Empty;
+
+    /// <summary>
     /// Jellyfin session ID this timer is bound to.
     /// </summary>
     public string SessionId { get; set; } = string.Empty;

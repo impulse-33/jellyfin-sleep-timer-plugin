@@ -38,7 +38,7 @@ internal static class ControllerTestExtensions
     public static SleepTimerService CreateService(SleepTimerManager manager, FakeSessionManager sessions, ClaimsPrincipal? caller = null)
     {
         var http = new DefaultHttpContext { User = caller ?? new ClaimsPrincipal() };
-        return new SleepTimerService(sessions.Instance, manager, NullLogger<SleepTimerService>.Instance)
+        return new SleepTimerService(sessions.Instance, manager)
         {
             ControllerContext = new ControllerContext { HttpContext = http }
         };

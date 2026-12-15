@@ -1,7 +1,6 @@
 using MediaBrowser.Controller.Session;
 using Microsoft.AspNetCore.Authorization;
 using Microsoft.AspNetCore.Mvc;
-using Microsoft.Extensions.Logging;
 
 namespace Jellyfin.Plugin.SleepTimer.Services;
 
@@ -43,7 +42,6 @@ public class SleepTimerService : ControllerBase
 
     private readonly ISessionManager _sessionManager;
     private readonly SleepTimerManager _timerManager;
-    private readonly ILogger<SleepTimerService> _logger;
 
     /// <summary>
     /// Creates the controller. The manager is the plugin's single live instance,
@@ -51,15 +49,20 @@ public class SleepTimerService : ControllerBase
     /// </summary>
     /// <param name="sessionManager">Jellyfin session manager.</param>
     /// <param name="timerManager">The plugin's timer manager.</param>
-    /// <param name="logger">Logger.</param>
-    public SleepTimerService(ISessionManager sessionManager, SleepTimerManager timerManager, ILogger<SleepTimerService> logger)
+    public SleepTimerService(ISessionManager sessionManager, SleepTimerManager timerManager)
     {
         _sessionManager = sessionManager;
         _timerManager = timerManager;
-        _logger = logger;
     }
 
     private bool IsAdministrator => User.IsInRole(AdministratorRole);
+
+    /// <summary>
+    /// The caller as the manager's ownership check sees it.
+    /// </summary>
+    /// <param name="callerId">Authenticated caller id.</param>
+    /// <returns>User id plus administrator flag.</returns>
+    private TimerCaller ToCaller(Guid callerId) => new(callerId, IsAdministrator);
 
     /// <summary>
     /// Reads the caller's device id from the authenticated principal. Jellyfin sets it
@@ -126,13 +129,16 @@ public class SleepTimerService : ControllerBase
     {
         return new
         {
+            timer.TimerId,
             timer.SessionId,
             timer.DeviceId,
             timer.UserId,
             EndTime = timer.EndTime.ToString("o"),
             State = timer.State.ToString(),
-            RemainingSeconds = Math.Max(0, (int)(timer.EndTime - now).TotalSeconds),
-            PopupRemainingSeconds = timer.PopupDeadline.HasValue ? Math.Max(0, (int)(timer.PopupDeadline.Value - now).TotalSeconds) : (int?)null,
+            // Round up: a live timer must never be reported as "0 s left", or a client
+            // that filters on a positive remaining time drops it silently.
+            RemainingSeconds = Math.Max(0, (int)Math.Ceiling((timer.EndTime - now).TotalSeconds)),
+            PopupRemainingSeconds = timer.PopupDeadline.HasValue ? Math.Max(0, (int)Math.Ceiling((timer.PopupDeadline.Value - now).TotalSeconds)) : (int?)null,
             timer.FadeEnabled,
             timer.FadeDurationSeconds
         };
@@ -206,7 +212,7 @@ public class SleepTimerService : ControllerBase
         }
 
         var now = _timerManager.UtcNow;
-        var candidates = _timerManager.GetAllTimers(now).Where(t => t.UserId == uid).ToList();
+        var candidates = _timerManager.GetTimersForUser(uid, now).ToList();
         var deviceId = CallerDeviceId();
 
         // The caller's own device wins, newest first within each tier. The second tier —
@@ -251,8 +257,11 @@ public class SleepTimerService : ControllerBase
         {
             session = _sessionManager.Sessions.FirstOrDefault(s => s.Id == request.SessionId);
 
-            // Do not confirm that another user's session exists.
-            if (session == null || !MayActOn(session.UserId, callerId.Value))
+            // Do not confirm that another user's session exists, and refuse a session with
+            // no owner: a timer recorded for Guid.Empty belongs to nobody who can see or
+            // cancel it. No playback is required — an administrator may arm a timer on a
+            // session that is between items.
+            if (session == null || session.UserId == Guid.Empty || !MayActOn(session.UserId, callerId.Value))
             {
                 return NotFound("Session not found.");
             }
@@ -285,6 +294,7 @@ public class SleepTimerService : ControllerBase
         {
             message = $"Sleep timer started for {request.DurationMinutes} minutes",
             sessionId = session.Id,
+            timerId = started.TimerId,
             endTime = started.EndTime.ToString("o")
         });
     }
@@ -294,9 +304,10 @@ public class SleepTimerService : ControllerBase
     /// dismisses the popup with "Continue Watching".
     /// </summary>
     /// <param name="sessionId">Jellyfin session ID.</param>
+    /// <param name="timerId">Optional timer instance the caller means; a stale id is refused.</param>
     [HttpDelete]
     [Route("Cancel/{sessionId}")]
-    public IActionResult CancelTimer(string sessionId)
+    public IActionResult CancelTimer(string sessionId, [FromQuery] string? timerId = null)
     {
         var callerId = CallerUserId();
         if (callerId == null)
@@ -304,24 +315,11 @@ public class SleepTimerService : ControllerBase
             return Unauthorized(new { message = "No user identity on the request." });
         }
 
-        var timer = _timerManager.GetTimer(sessionId);
-        if (timer == null)
+        if (!_timerManager.CancelTimer(sessionId, ToCaller(callerId.Value), timerId))
         {
             return NotFound("No sleep timer for that session.");
         }
 
-        if (!MayActOn(timer.UserId, callerId.Value))
-        {
-            _logger.LogDebug(
-                "Refusing cancel of session {SessionId} owned by {OwnerId} for caller {CallerId}",
-                sessionId,
-                timer.UserId,
-                callerId.Value);
-
-            return NotFound("No sleep timer for that session.");
-        }
-
-        _timerManager.CancelTimer(sessionId);
         return Ok(new { message = "Sleep timer cancelled" });
     }
 
@@ -357,17 +355,14 @@ public class SleepTimerService : ControllerBase
             return BadRequest("No active session found for the current user.");
         }
 
-        var timer = _timerManager.GetTimer(sessionId);
-        if (timer == null || !MayActOn(timer.UserId, callerId.Value))
-        {
-            return NotFound("No sleep timer for that session.");
-        }
-
-        var newEnd = _timerManager.ExtendTimer(sessionId, request.AdditionalMinutes);
+        // Ownership, the timer-instance check and the mutation happen under one lock in
+        // the manager; a snapshot check followed by a second call left a window where a
+        // new Start could slip in between.
+        var newEnd = _timerManager.ExtendTimer(sessionId, request.AdditionalMinutes, ToCaller(callerId.Value), request.TimerId);
         if (newEnd == null)
         {
-            // No timer, an invalid amount, or a timer that had already ended and was
-            // stopped instead of revived.
+            // No timer, not the caller's, superseded, an invalid amount, or a timer that
+            // had already ended and was stopped instead of revived.
             return NotFound("Sleep timer could not be extended.");
         }
 
@@ -382,7 +377,7 @@ public class SleepTimerService : ControllerBase
 
     /// <summary>
     /// Report the user's popup choice. "continue" cancels the timer; "stop" stops
-    /// playback. Also called when the popup countdown reaches zero on the client side.
+    /// playback. Only accepted while the timer is awaiting the dialog answer.
     /// </summary>
     /// <param name="request">Popup response. Any UserId in the body is ignored.</param>
     [HttpPost]
@@ -412,13 +407,11 @@ public class SleepTimerService : ControllerBase
             return BadRequest("No active session found for the current user.");
         }
 
-        var timer = _timerManager.GetTimer(sessionId);
-        if (timer == null || !MayActOn(timer.UserId, callerId.Value))
+        if (!_timerManager.HandlePopupResponse(sessionId, request.Action, ToCaller(callerId.Value), request.TimerId))
         {
             return NotFound("No sleep timer for that session.");
         }
 
-        _timerManager.HandlePopupResponse(sessionId, request.Action);
         return Ok(new { message = $"Popup response: {request.Action}" });
     }
 }
@@ -461,6 +454,12 @@ public class ExtendTimerRequest
     public string? SessionId { get; set; }
 
     /// <summary>
+    /// Optional timer instance the caller means (from Start or TimerByUser). When given
+    /// and it no longer matches the timer stored for the session, the extend is refused.
+    /// </summary>
+    public string? TimerId { get; set; }
+
+    /// <summary>
     /// Minutes to add to the existing EndTime.
     /// </summary>
     public int AdditionalMinutes { get; set; }
@@ -481,6 +480,12 @@ public class PopupResponseRequest
     /// Optional. Defaults to the caller's own playing session.
     /// </summary>
     public string? SessionId { get; set; }
+
+    /// <summary>
+    /// Optional timer instance the caller means (from Start or TimerByUser). When given
+    /// and it no longer matches the timer stored for the session, the response is ignored.
+    /// </summary>
+    public string? TimerId { get; set; }
 
     /// <summary>
     /// "continue" (cancel timer, keep watching) or "stop" (stop playback).

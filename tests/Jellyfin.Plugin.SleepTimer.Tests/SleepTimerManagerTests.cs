@@ -1,6 +1,5 @@
 using MediaBrowser.Model.Session;
 using Microsoft.Extensions.Logging.Abstractions;
-using Microsoft.Extensions.Time.Testing;
 
 namespace Jellyfin.Plugin.SleepTimer.Tests;
 
@@ -15,7 +14,8 @@ public class SleepTimerManagerTests : IDisposable
     private static readonly TimeSpan JustOver = TimeSpan.FromMilliseconds(50);
 
     private readonly FakeSessionManager _fake = new();
-    private readonly FakeTimeProvider _clock = new(DateTimeOffset.UtcNow);
+    private readonly ManualClock _clock = new(DateTimeOffset.UtcNow);
+    private static readonly TimerCaller Admin = new(Guid.NewGuid(), IsAdmin: true);
     private readonly List<SleepTimerManager> _managers = new();
 
     private SleepTimerManager CreateManager(int graceSeconds = 60, bool popup = true, bool fade = false)
@@ -78,7 +78,7 @@ public class SleepTimerManagerTests : IDisposable
         var manager = CreateManager();
         manager.StartTimer("s1", Guid.NewGuid(), 30);
 
-        manager.CancelTimer("s1");
+        manager.CancelTimer("s1", Admin);
 
         Assert.Null(manager.GetTimer("s1"));
         Assert.Empty(_fake.Commands);
@@ -91,10 +91,10 @@ public class SleepTimerManagerTests : IDisposable
         manager.StartTimer("s1", Guid.NewGuid(), 30);
         var before = manager.GetTimer("s1")!.EndTime;
 
-        Assert.NotNull(manager.ExtendTimer("s1", 5));
+        Assert.NotNull(manager.ExtendTimer("s1", 5, Admin));
         Assert.Equal(before.AddMinutes(5), manager.GetTimer("s1")!.EndTime);
-        Assert.Null(manager.ExtendTimer("unknown", 5));
-        Assert.Null(manager.ExtendTimer("s1", 0));
+        Assert.Null(manager.ExtendTimer("unknown", 5, Admin));
+        Assert.Null(manager.ExtendTimer("s1", 0, Admin));
     }
 
     [Fact]
@@ -106,7 +106,7 @@ public class SleepTimerManagerTests : IDisposable
         manager.Tick();
         Assert.Equal(SleepTimerState.PopupPending, manager.GetTimer("s1")!.State);
 
-        Assert.NotNull(manager.ExtendTimer("s1", 5));
+        Assert.NotNull(manager.ExtendTimer("s1", 5, Admin));
 
         var timer = manager.GetTimer("s1")!;
         Assert.Equal(SleepTimerState.Running, timer.State);
@@ -118,9 +118,12 @@ public class SleepTimerManagerTests : IDisposable
     public async Task PopupResponse_stop_sends_a_stop_command_and_removes_the_timer()
     {
         var manager = CreateManager();
-        manager.StartTimer("s1", Guid.NewGuid(), 30);
+        manager.StartTimer("s1", Guid.NewGuid(), 1);
+        _clock.Advance(TimeSpan.FromMinutes(1) + JustOver);
+        manager.Tick();
+        Assert.Equal(SleepTimerState.PopupPending, manager.GetTimer("s1")!.State);
 
-        manager.HandlePopupResponse("s1", "stop");
+        Assert.True(manager.HandlePopupResponse("s1", "stop", Admin));
         await Task.Delay(50);
 
         var command = Assert.Single(_fake.Commands);
@@ -133,12 +136,91 @@ public class SleepTimerManagerTests : IDisposable
     public async Task PopupResponse_continue_cancels_without_a_stop_command()
     {
         var manager = CreateManager();
-        manager.StartTimer("s1", Guid.NewGuid(), 30);
+        manager.StartTimer("s1", Guid.NewGuid(), 1);
+        _clock.Advance(TimeSpan.FromMinutes(1) + JustOver);
+        manager.Tick();
 
-        manager.HandlePopupResponse("s1", "continue");
+        Assert.True(manager.HandlePopupResponse("s1", "continue", Admin));
         await Task.Delay(50);
 
         Assert.Null(manager.GetTimer("s1"));
+        Assert.Empty(_fake.Commands);
+    }
+
+    [Fact]
+    public void PopupResponse_is_refused_while_the_timer_is_running()
+    {
+        // "stop"/"continue" without a dialog behind them are a cancel and a remote stop;
+        // the manager only accepts an answer while PopupPending.
+        var manager = CreateManager();
+        var session = _fake.AddSession(playing: true);
+        manager.StartTimer(session.Id, Guid.NewGuid(), 30);
+
+        Assert.False(manager.HandlePopupResponse(session.Id, "stop", Admin));
+        Assert.False(manager.HandlePopupResponse(session.Id, "continue", Admin));
+        Thread.Sleep(50);
+
+        Assert.Empty(_fake.Commands);
+        Assert.Equal(SleepTimerState.Running, manager.GetTimer(session.Id)!.State);
+    }
+
+    [Fact]
+    public void A_popup_response_naming_a_replaced_timer_leaves_the_replacement_alone()
+    {
+        var manager = CreateManager(graceSeconds: 30);
+        var userId = Guid.NewGuid();
+        var first = manager.StartTimer("s1", userId, 1)!;
+        _clock.Advance(TimeSpan.FromMinutes(1) + JustOver);
+        manager.Tick();
+        manager.StartTimer("s1", userId, 30);
+        var second = manager.GetTimer("s1")!;
+        Assert.NotEqual(first.TimerId, second.TimerId);
+
+        Assert.False(manager.HandlePopupResponse("s1", "stop", new TimerCaller(userId, false), first.TimerId));
+        Assert.False(manager.CancelTimer("s1", new TimerCaller(userId, false), first.TimerId));
+        Assert.Null(manager.ExtendTimer("s1", 5, new TimerCaller(userId, false), first.TimerId));
+
+        // With the current id, or no id at all, the same owner can act.
+        Assert.NotNull(manager.ExtendTimer("s1", 5, new TimerCaller(userId, false), second.TimerId));
+        Assert.True(manager.CancelTimer("s1", new TimerCaller(userId, false)));
+    }
+
+    [Fact]
+    public void An_owner_may_cancel_and_a_stranger_may_not()
+    {
+        var manager = CreateManager();
+        var userId = Guid.NewGuid();
+        manager.StartTimer("s1", userId, 30);
+
+        Assert.False(manager.CancelTimer("s1", new TimerCaller(Guid.NewGuid(), false)));
+        Assert.Null(manager.ExtendTimer("s1", 5, new TimerCaller(Guid.NewGuid(), false)));
+        Assert.NotNull(manager.GetTimer("s1"));
+
+        Assert.NotNull(manager.ExtendTimer("s1", 5, new TimerCaller(userId, false)));
+        Assert.True(manager.CancelTimer("s1", new TimerCaller(userId, false)));
+        Assert.Null(manager.GetTimer("s1"));
+    }
+
+    [Fact]
+    public void GetTimerByUser_leaves_other_users_timers_alone()
+    {
+        var manager = CreateManager(graceSeconds: 30);
+        var alice = Guid.NewGuid();
+        var bob = Guid.NewGuid();
+        manager.StartTimer("alice-session", alice, 30);
+        manager.StartTimer("bob-session", bob, 1);
+
+        // The monitor never runs on its own with ManualClock: Bob's timer is already
+        // PopupPending and only a read could notice that its deadline has passed.
+        _clock.Advance(TimeSpan.FromMinutes(1) + JustOver);
+        manager.Tick();
+        _clock.Advance(TimeSpan.FromSeconds(31));
+
+        var forAlice = manager.GetTimersForUser(alice);
+        Thread.Sleep(50);
+
+        Assert.Single(forAlice);
+        Assert.Equal(alice, forAlice[0].UserId);
         Assert.Empty(_fake.Commands);
     }
 
@@ -415,7 +497,7 @@ public class SleepTimerManagerTests : IDisposable
         _clock.Advance(TimeSpan.FromMinutes(1) + TimeSpan.FromSeconds(200));
         Assert.Equal(SleepTimerState.PopupPending, manager.GetTimer("s1")!.State);
 
-        Assert.NotNull(manager.ExtendTimer("s1", 5));
+        Assert.NotNull(manager.ExtendTimer("s1", 5, Admin));
 
         var timer = manager.GetTimer("s1")!;
         Assert.Equal(SleepTimerState.Running, timer.State);
@@ -435,7 +517,7 @@ public class SleepTimerManagerTests : IDisposable
         manager.StartTimer("s1", Guid.NewGuid(), 1);
         _clock.Advance(TimeSpan.FromMinutes(1) + JustOver);
 
-        Assert.Null(manager.ExtendTimer("s1", 5));
+        Assert.Null(manager.ExtendTimer("s1", 5, Admin));
         await Task.Delay(50);
 
         Assert.Single(_fake.Commands);
@@ -450,7 +532,7 @@ public class SleepTimerManagerTests : IDisposable
         var manager = CreateManager();
         manager.StartTimer("s1", Guid.NewGuid(), 30);
 
-        Assert.NotNull(manager.ExtendTimer("s1", SleepTimerManager.MaxDurationMinutes));
+        Assert.NotNull(manager.ExtendTimer("s1", SleepTimerManager.MaxDurationMinutes, Admin));
 
         Assert.Equal(Now.AddMinutes(SleepTimerManager.MaxDurationMinutes), manager.GetTimer("s1")!.EndTime);
     }
@@ -464,7 +546,7 @@ public class SleepTimerManagerTests : IDisposable
         manager.StartTimer("s1", Guid.NewGuid(), 30);
         var before = manager.GetTimer("s1")!.EndTime;
 
-        await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() => manager.ExtendTimer("s1", 5))));
+        await Task.WhenAll(Enumerable.Range(0, 8).Select(_ => Task.Run(() => manager.ExtendTimer("s1", 5, Admin))));
 
         Assert.Equal(before.AddMinutes(40), manager.GetTimer("s1")!.EndTime);
     }

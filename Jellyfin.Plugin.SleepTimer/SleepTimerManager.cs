@@ -203,26 +203,29 @@ public class SleepTimerManager : IDisposable
     /// <param name="userId">Jellyfin user ID that owns the timer.</param>
     /// <param name="durationMinutes">Countdown length in minutes (1 to <see cref="MaxDurationMinutes"/>).</param>
     /// <param name="deviceId">Device the timer belongs to; empty when unknown.</param>
-    /// <returns>A snapshot of the started timer, or null when the duration was rejected.</returns>
+    /// <returns>A snapshot of the started timer, or null when the session or duration was rejected.</returns>
     public SleepTimer? StartTimer(
         string sessionId,
         Guid userId,
         int durationMinutes,
         string deviceId = "")
     {
-        if (durationMinutes <= 0 || durationMinutes > MaxDurationMinutes)
+        if (string.IsNullOrWhiteSpace(sessionId) || durationMinutes <= 0 || durationMinutes > MaxDurationMinutes)
         {
             _logger.LogWarning(
-                "Rejecting sleep timer with invalid duration: {Minutes} minutes (allowed 1-{Max})",
+                "Rejecting sleep timer: session '{SessionId}', {Minutes} minutes (allowed 1-{Max})",
+                sessionId,
                 durationMinutes,
                 MaxDurationMinutes);
             return null;
         }
 
         var timer = new SleepTimer();
+        SleepTimer snapshot;
         lock (_sync)
         {
             var now = UtcNow;
+            timer.TimerId = Guid.NewGuid().ToString("N");
             timer.SessionId = sessionId;
             timer.UserId = userId;
             timer.DeviceId = deviceId;
@@ -232,31 +235,50 @@ public class SleepTimerManager : IDisposable
             timer.InterruptedAt = null;
 
             _timers[sessionId] = timer;
+
+            // Copy inside the lock: a tick or an extend right after it would otherwise
+            // be observable half-applied in the returned snapshot.
+            snapshot = timer.Clone();
         }
 
         _logger.LogInformation("Sleep timer started for session {SessionId}: {Minutes} minutes (ends at {EndTime:HH:mm:ss} UTC)",
-            sessionId, durationMinutes, timer.EndTime);
+            sessionId, durationMinutes, snapshot.EndTime);
 
-        return timer.Clone();
+        return snapshot;
     }
 
     /// <summary>
-    /// Cancel the timer for a session. Removes it from the active set.
+    /// Cancel the timer for a session, if the caller may act on it and the named timer
+    /// instance (when one is given) is still the one stored. Removes it from the active set.
     /// </summary>
     /// <param name="sessionId">Jellyfin session ID.</param>
-    public void CancelTimer(string sessionId)
+    /// <param name="caller">Who is asking; owns the timer or is an administrator.</param>
+    /// <param name="timerId">Timer instance the caller means, or null for whichever is there.</param>
+    /// <returns>True when a timer was removed.</returns>
+    public bool CancelTimer(string sessionId, TimerCaller caller, string? timerId = null)
     {
         bool removed;
         lock (_sync)
         {
-            removed = _timers.TryRemove(sessionId, out _);
+            removed = _timers.TryGetValue(sessionId, out var timer)
+                && caller.MayActOn(timer.UserId)
+                && TimerMatches(timer, timerId)
+                && RemoveTimer(timer);
         }
 
         if (removed)
         {
             _logger.LogInformation("Sleep timer cancelled for session {SessionId}", sessionId);
         }
+
+        return removed;
     }
+
+    /// <summary>
+    /// True when the caller named no timer instance, or named the one that is stored.
+    /// </summary>
+    private static bool TimerMatches(SleepTimer timer, string? timerId)
+        => string.IsNullOrEmpty(timerId) || string.Equals(timer.TimerId, timerId, StringComparison.Ordinal);
 
     /// <summary>
     /// Get the timer for a session, or null if none exists. A timer whose
@@ -281,10 +303,13 @@ public class SleepTimerManager : IDisposable
         {
             if (_timers.TryGetValue(sessionId, out var timer))
             {
-                toStop = Advance(timer, now);
-                if (_timers.ContainsKey(sessionId))
+                if (Advance(timer, now, out var shouldStop))
                 {
                     snapshot = timer.Clone();
+                }
+                else if (shouldStop)
+                {
+                    toStop = timer;
                 }
             }
         }
@@ -312,17 +337,65 @@ public class SleepTimerManager : IDisposable
         {
             foreach (var timer in _timers.Values)
             {
-                var stopped = Advance(timer, now);
-                if (stopped != null)
+                if (!Advance(timer, now, out var shouldStop))
                 {
-                    (toStop ??= new List<SleepTimer>()).Add(stopped);
+                    if (shouldStop)
+                    {
+                        (toStop ??= new List<SleepTimer>()).Add(timer);
+                    }
+
                     continue;
                 }
 
-                if (_timers.ContainsKey(timer.SessionId))
+                active.Add(timer.Clone());
+            }
+        }
+
+        if (toStop != null)
+        {
+            foreach (var timer in toStop)
+            {
+                _ = StopPlaybackAsync(timer);
+            }
+        }
+
+        return active;
+    }
+
+    /// <summary>
+    /// Returns snapshots of one user's active timers, each brought to its current
+    /// state. Other users' timers are left alone: a page-load read for one user must
+    /// not run the monitor's work (or fire a Stop) for anyone else.
+    /// </summary>
+    /// <param name="userId">Owner whose timers to return.</param>
+    /// <param name="asOf">Time to evaluate the timers against. See <see cref="GetTimer"/>.</param>
+    /// <returns>The user's timers still armed after the refresh.</returns>
+    public IReadOnlyList<SleepTimer> GetTimersForUser(Guid userId, DateTime? asOf = null)
+    {
+        var now = asOf ?? UtcNow;
+        var active = new List<SleepTimer>();
+        List<SleepTimer>? toStop = null;
+
+        lock (_sync)
+        {
+            foreach (var timer in _timers.Values)
+            {
+                if (timer.UserId != userId)
                 {
-                    active.Add(timer.Clone());
+                    continue;
                 }
+
+                if (!Advance(timer, now, out var shouldStop))
+                {
+                    if (shouldStop)
+                    {
+                        (toStop ??= new List<SleepTimer>()).Add(timer);
+                    }
+
+                    continue;
+                }
+
+                active.Add(timer.Clone());
             }
         }
 
@@ -343,11 +416,14 @@ public class SleepTimerManager : IDisposable
     /// </summary>
     /// <param name="sessionId">Jellyfin session ID.</param>
     /// <param name="additionalMinutes">Minutes to add to EndTime.</param>
+    /// <param name="caller">Who is asking; owns the timer or is an administrator.</param>
+    /// <param name="timerId">Timer instance the caller means, or null for whichever is there.</param>
     /// <returns>
     /// The end time the timer now has, or null when nothing was extended — no such timer,
-    /// an invalid amount, or a timer that had already ended and was stopped instead.
+    /// a timer the caller may not act on or that has been replaced, an invalid amount, or
+    /// a timer that had already ended and was stopped instead.
     /// </returns>
-    public DateTime? ExtendTimer(string sessionId, int additionalMinutes)
+    public DateTime? ExtendTimer(string sessionId, int additionalMinutes, TimerCaller caller, string? timerId = null)
     {
         if (additionalMinutes <= 0 || additionalMinutes > MaxDurationMinutes)
         {
@@ -368,15 +444,21 @@ public class SleepTimerManager : IDisposable
                 return null;
             }
 
+            if (!caller.MayActOn(timer.UserId) || !TimerMatches(timer, timerId))
+            {
+                // A stale dialog's extend names a timer that has since been replaced; it
+                // must not touch the replacement.
+                _logger.LogDebug("Refusing extend for session {SessionId}: not owned by the caller or superseded", sessionId);
+                return null;
+            }
+
             var now = UtcNow;
 
             // Catch the timer up first. A deadline that passed since the last monitor pass
             // (or with the popup disabled) means this timer has already ended, and reviving
             // it would hand back minutes the viewer never asked to keep — so it is stopped
             // and the extend is refused.
-            toStop = Advance(timer, now);
-
-            if (toStop == null && _timers.ContainsKey(sessionId))
+            if (Advance(timer, now, out var shouldStop))
             {
                 // Measured from the later of EndTime and now: a timer that has already fired
                 // (PopupPending) has an EndTime in the past, and adding to that would hand
@@ -400,6 +482,10 @@ public class SleepTimerManager : IDisposable
                     timer.FadeDurationSeconds = 0;
                 }
             }
+            else if (shouldStop)
+            {
+                toStop = timer;
+            }
         }
 
         if (toStop != null)
@@ -422,32 +508,66 @@ public class SleepTimerManager : IDisposable
     }
 
     /// <summary>
-    /// Process the client's popup response.
-    /// "continue" cancels the timer (user is still awake).
-    /// "stop" immediately stops playback.
+    /// Process the client's popup response. Only a timer that is showing the dialog
+    /// (<see cref="SleepTimerState.PopupPending"/>) accepts one — "stop" and "continue"
+    /// on a running timer are a cancel and a remote stop with no dialog behind them.
+    /// "continue" cancels the timer (user is still awake); "stop" immediately stops playback.
     /// </summary>
     /// <param name="sessionId">Jellyfin session ID.</param>
     /// <param name="action">"continue" or "stop".</param>
-    public void HandlePopupResponse(string sessionId, string action)
+    /// <param name="caller">Who is asking; owns the timer or is an administrator.</param>
+    /// <param name="timerId">Timer instance the caller means, or null for whichever is there.</param>
+    /// <returns>True when the response was accepted and acted on.</returns>
+    public bool HandlePopupResponse(string sessionId, string action, TimerCaller caller, string? timerId = null)
     {
         SleepTimer? toStop = null;
+        bool accepted;
 
         lock (_sync)
         {
             if (!_timers.TryGetValue(sessionId, out var timer))
             {
                 _logger.LogWarning("Popup response for unknown session {SessionId}", sessionId);
-                return;
+                return false;
             }
 
-            if (action == "stop")
+            if (!caller.MayActOn(timer.UserId) || !TimerMatches(timer, timerId))
+            {
+                _logger.LogDebug("Ignoring popup response for session {SessionId}: not owned by the caller or superseded", sessionId);
+                return false;
+            }
+
+            var now = UtcNow;
+
+            // Bring an overdue timer to its state first: a deadline that has already
+            // passed is a hard stop, whether or not the dialog got an answer in time.
+            if (!Advance(timer, now, out var shouldStop))
+            {
+                if (shouldStop)
+                {
+                    toStop = timer;
+                }
+
+                accepted = shouldStop;
+            }
+            else if (timer.State != SleepTimerState.PopupPending)
+            {
+                _logger.LogDebug(
+                    "Ignoring popup response '{Action}' for session {SessionId}: timer is {State}, not awaiting a dialog answer",
+                    action,
+                    sessionId,
+                    timer.State);
+                accepted = false;
+            }
+            else if (action == "stop")
             {
                 // Terminate the timer for real: leaving it in the dictionary kept the
                 // monitor's PopupPending branch armed, so a second Stop went out at the popup
                 // deadline and TimerByUser kept advertising a timer that no longer existed,
                 // which re-showed the dialog after a reload. Removing by identity means a
                 // response that lost a race against a new timer leaves that timer alone.
-                if (RemoveTimer(timer))
+                accepted = RemoveTimer(timer);
+                if (accepted)
                 {
                     _logger.LogInformation("User chose to stop playback for session {SessionId}", sessionId);
                     toStop = timer;
@@ -456,11 +576,12 @@ public class SleepTimerManager : IDisposable
             else if (action == "continue")
             {
                 _logger.LogInformation("User chose to continue watching for session {SessionId}", sessionId);
-                RemoveTimer(timer);
+                accepted = RemoveTimer(timer);
             }
             else
             {
                 _logger.LogWarning("Unknown popup action '{Action}' for session {SessionId}", action, sessionId);
+                accepted = false;
             }
         }
 
@@ -468,6 +589,8 @@ public class SleepTimerManager : IDisposable
         {
             _ = StopPlaybackAsync(toStop);
         }
+
+        return accepted;
     }
 
     /// <summary>
@@ -484,10 +607,9 @@ public class SleepTimerManager : IDisposable
         {
             foreach (var timer in _timers.Values)
             {
-                var stopped = Advance(timer, now);
-                if (stopped != null)
+                if (!Advance(timer, now, out var shouldStop) && shouldStop)
                 {
-                    (toStop ??= new List<SleepTimer>()).Add(stopped);
+                    (toStop ??= new List<SleepTimer>()).Add(timer);
                 }
             }
         }
@@ -509,9 +631,12 @@ public class SleepTimerManager : IDisposable
     /// </summary>
     /// <param name="timer">Timer to bring up to date. The caller holds <see cref="_sync"/>.</param>
     /// <param name="now">Current time.</param>
-    /// <returns>The timer when playback must be stopped for it, otherwise null.</returns>
-    private SleepTimer? Advance(SleepTimer timer, DateTime now)
+    /// <param name="shouldStop">True when the timer was removed and playback must be stopped for it.</param>
+    /// <returns>True while the timer is still armed; false when this call removed it.</returns>
+    private bool Advance(SleepTimer timer, DateTime now, out bool shouldStop)
     {
+        shouldStop = false;
+
         if (timer.State == SleepTimerState.Interrupted)
         {
             // Anchored to the stop report rather than to when this pass noticed it,
@@ -524,9 +649,10 @@ public class SleepTimerManager : IDisposable
                     "Sleep timer dropped for session {SessionId}: playback did not resume within {Grace}s",
                     timer.SessionId,
                     PlaybackResumeGrace.TotalSeconds);
+                return false;
             }
 
-            return null;
+            return true;
         }
 
         // Timer is running and has reached zero
@@ -549,23 +675,22 @@ public class SleepTimerManager : IDisposable
                     timer.SessionId,
                     _popupGracePeriodSeconds,
                     timer.FadeDurationSeconds);
-            }
-            else
-            {
-                _logger.LogInformation("Sleep timer expired for session {SessionId} — stopping playback (popup disabled)", timer.SessionId);
-                return RemoveTimer(timer) ? timer : null;
+                return true;
             }
 
-            return null;
+            _logger.LogInformation("Sleep timer expired for session {SessionId} — stopping playback (popup disabled)", timer.SessionId);
+            shouldStop = RemoveTimer(timer);
+            return false;
         }
 
         // Popup grace period has expired → hard stop playback
         if (timer.State == SleepTimerState.PopupPending && now >= timer.PopupDeadline)
         {
-            return RemoveTimer(timer) ? timer : null;
+            shouldStop = RemoveTimer(timer);
+            return false;
         }
 
-        return null;
+        return true;
     }
 
     /// <summary>
@@ -740,5 +865,36 @@ public class SleepTimerManager : IDisposable
         _sessionManager.PlaybackStopped -= OnPlaybackStopped;
         _sessionManager.PlaybackStart -= OnPlaybackStart;
         _sessionManager.SessionEnded -= OnSessionEnded;
+
+        // Wait (bounded) for a pass that is already running, then drop the timers: a
+        // callback that woke just before Dispose must not send a Stop after the plugin
+        // is gone.
+        var deadline = DateTime.UtcNow.AddSeconds(2);
+        while (Volatile.Read(ref _monitorRunning) != 0 && DateTime.UtcNow < deadline)
+        {
+            Thread.Sleep(10);
+        }
+
+        lock (_sync)
+        {
+            _timers.Clear();
+        }
     }
+}
+
+/// <summary>
+/// Who is acting on a timer: the authenticated user and whether they are an
+/// administrator. Ownership is decided against the timer's recorded owner.
+/// </summary>
+/// <param name="UserId">The caller's Jellyfin user id.</param>
+/// <param name="IsAdmin">True when the caller holds the Administrator role.</param>
+public readonly record struct TimerCaller(Guid UserId, bool IsAdmin)
+{
+    /// <summary>
+    /// True when this caller may act on a timer owned by <paramref name="ownerId"/>.
+    /// Administrators may act on any timer; everyone else only on their own.
+    /// </summary>
+    /// <param name="ownerId">User id recorded on the timer.</param>
+    /// <returns>True when the action is permitted.</returns>
+    public bool MayActOn(Guid ownerId) => IsAdmin || ownerId == UserId;
 }
